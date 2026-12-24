@@ -63,8 +63,8 @@ MVP from task:5932). `done` = emitted today; `gap` = not emitted, see the gap li
 | native chart slots | `insert.chart` + `chart.options` (title, legend, dataLabels, gridlines, textColor) + companion `insert.textBox` for the bounded `title`, `subtitle`, `caption`, `source` and `note`/`notes`/`footnote` entries | done for `column`/`bar` (clustered, stacked), `area` (standard, stacked), `line` (standard), `pie`, `doughnut`, `radar`; the type and grouping are normalized by upstream `_chart_kind`/`_chart_grouping` (aliases `columnStacked`, `donut`, case, `chart_grouping`, `{"type":"column","stacked":true}`); series values are coerced to numbers with upstream `_chart_point_value`, and a non-numeric value or a malformed `series` keeps the fallback with a warning; data goes in `insert.chart` itself (`chart.data` not repeated); other types/groupings: **gap** — warning, fallback shapes kept |
 | native table slots | `insert.table` + `table.options` (header row, banding) + `table.borders` + `table.columnWidth`/`table.rowHeight` (from `column_widths`/`row_heights`) + `table.merge` (`row_span`/`col_span`) + `text.set {cell}` with `table.selectCells` + `format.*` per cell | done for `ppt-master.semantic-table.v2` (defaults/cell styles expanded by `semantic_table.expand_semantic_table_payload`); formatting is scoped by `table.selectCells` — DeckCraft applies `format.*` to the current selection or, without one, to every written cell; invalid `table.merge` (out-of-grid, overlapping) keeps the fallback with a warning; table-wide colour/padding style fields: gap |
 | formulas (OMML) | — | **gap** — no equation command in DeckCraft 0.20.0; render to picture or text |
-| animations (entrance/emphasis/path/exit) | `animation.add {effect, class, start, duration, delay, ids}` | done for the upstream presets with a DeckCraft counterpart and for every `path_*` preset (upstream OOXML path string via `effect:"customPath", class:"path"`); sources: `-a/--animation` (`auto`, `mixed`, `random`, one effect, `none`), `--animation-duration`, `--animation-trigger`, `--animation-stagger`, `animations.json` `defaults.animation` / `slides.<stem>.animation` (`effect`, `duration`, `stagger`, `trigger`) and `slides.<stem>.groups.<group id>` (`effect`, `duration`, `delay`, `order`, `trigger`, `effects[]`); targets are the top-level `<g id>` groups upstream animates (chrome skipped unless named in the sidecar, top-level primitives fallback ≤ 8); order, Start mode, default stagger delay and per-group overrides reuse upstream `ordered_animation_effects` / `pick_animation_effect`; unmapped presets, `trigger_shape`, `effect_options`, Morph pairs and timing modifiers: **gap** — warning, that row is left out |
-| slide transitions | `transition.set {kind, duration}`, `transition.timing {after}` | done: `-t/--transition` and `--transition-duration`, then `animations.json` `defaults.transition` / `slides.<stem>.transition` (`effect`, `duration`, `auto_advance`); the 48 canonical upstream keys map onto the DeckCraft gallery (`random_bars`→`randomBar`, `page_curl`→`pageCurlDouble`, `ferris_wheel`→`ferris`, `fly_through`→`flythrough`, `checkerboard`→`checker`, …); `-t none` emits no `transition.set`, only `transition.timing` when auto-advance is set; an unknown kind warns and falls back to fade; transition `effect_options`, option-carrying aliases, sounds and `--kiosk`: **gap** (see below) |
+| animations (entrance/emphasis/path/exit) | `animation.add {effect, class, option, start, duration, delay, ids}` | done for the upstream presets with a DeckCraft counterpart and for every `path_*` preset (upstream OOXML path string via `effect:"customPath", class:"path"`); sources: `-a/--animation` (`auto`, `mixed`, `random`, one effect, `none`), `--animation-duration`, `--animation-trigger`, `--animation-stagger`, `animations.json` `defaults.animation` / `slides.<stem>.animation` (`effect`, `effect_options.direction`, `duration`, `stagger`, `trigger`) and `slides.<stem>.groups.<group id>` (legacy single-effect object or the `effects[]` envelope, each row with `effect`, `effect_options.direction`, `duration`, `delay`, `order`, `trigger`); a group is explicit, like upstream, when any of its rows names a non-`none` effect (`animation_group_effect_entries`), so `groups.<id>.effects: [{effect: …}]` animates even under the CLI-default `-a none`; targets are the top-level `<g id>` groups upstream animates (chrome skipped unless named in the sidecar, top-level primitives fallback ≤ 8); order, Start mode, default stagger delay and per-group overrides reuse upstream `ordered_animation_effects` / `pick_animation_effect`; `option` reproduces the upstream preset default (`split`→`vertIn`, `strips`→`ld`, `wipe`→`t`) and the upstream direction (`fly`/`wipe`/`split`/`strips`, incl. legacy aliases such as `-a fly_left` → `fly` `l`), verified against the exported `animEffect filter`; unmapped presets, `trigger_shape`, other `effect_options` (amount, size, color, `relative`, …), Morph pairs and timing modifiers: **gap** — warning, that row is left out (or plays with the DeckCraft default option) |
+| slide transitions | `transition.set {kind, duration, option}`, `transition.timing {after}`, `show.setup {type: "kiosk", loop: true}` | done: `-t/--transition` and `--transition-duration`, then `animations.json` `defaults.transition` / `slides.<stem>.transition` (`effect`, `duration`, `auto_advance`); the 48 canonical upstream keys map onto the DeckCraft gallery (`random_bars`→`randomBar`, `page_curl`→`pageCurlDouble`, `ferris_wheel`→`ferris`, `fly_through`→`flythrough`, `checkerboard`→`checker`, …) and `option` is sent wherever DeckCraft's default preset differs from upstream (`page_curl`→`pageCurlDouble` `singleR`, `push` `r`, `split` `horzOut`, `reveal` `smoothlyRight`, `cover`/`uncover`/`vortex`/`switch`/`flip`/`gallery`/`cube`/`rotate`/`orbit`/`ferris`/`conveyor`/`pan` `r`, `fall_over`/`drape`/`peel_off`/`wind`/`airplane`/`origami` `r`, `shred` `stripsOut`); `--kiosk` emits `show.setup {type: "kiosk", loop: true}` once after `file.new` (`ppt/presProps.xml`: `<p:showPr loop="1"><p:kiosk/>`); `--no-animations` suppresses transition and object motion but still reads the sidecar for `auto_advance` (upstream `advance_only_config`) and, like upstream, refuses to combine with `-t`, `--transition-duration`, `-a`, `--animation-duration`, `--animation-trigger` or `--animation-stagger`; `-t none` emits no `transition.set`, only `transition.timing` when auto-advance is set; an unknown kind warns and falls back to fade; transition `effect_options`, option-carrying aliases and sounds: **gap** (see below) |
 | speaker notes | `slide.notes` | later task |
 | narration audio | `insert.audio` + `media.options` (autoplay, acrossSlides, trim, fade) + `transition.timing {after}` | later task |
 | template / master | `design.browseTheme` (.pptx/.potx/.thmx), `design.theme`, `design.colors` | later task |
@@ -81,7 +81,8 @@ MVP from task:5932). `done` = emitted today; `gap` = not emitted, see the gap li
   `PROJECT/validation/<output stem>.commands.txt`, never next to the deliverable.
 - Converter warnings (a page whose native chart/table fell back to its SVG shapes) go
   to stderr and to `PROJECT/validation/<output stem>.warnings.txt`; the file is
-  rewritten per export and removed when the export has no warnings.
+  rewritten per export and removed when the export has no warnings. An identical
+  message coming from several slides is reported once (first slide wins).
 - Native object bounds come from the payload `x`/`y`/`width`/`height`, then the marker
   attributes `data-pptx-x`/`-y`/`-width`/`-height`, then `data-pptx-bounds`, then
   upstream `_inferred_bounds` over the visible fallback geometry — the same order
@@ -93,18 +94,30 @@ MVP from task:5932). `done` = emitted today; `gap` = not emitted, see the gap li
   `--animation-config` path; version 1, validated with upstream
   `validate_transition_config` / `validate_animation_config_errors`), and
   `slide_motion(settings, slide_name, plan)` turns one slide into its `transition.*` /
-  `animation.add` rows. An invalid sidecar or flag warns and falls back (default
-  transition, sidecar ignored) instead of failing the export.
+  `animation.add` rows; `settings.deck_commands` carries the deck-level `show.setup`
+  emitted once after `file.new`. `--no-animations` still loads the sidecar and keeps
+  only `auto_advance` (upstream `advance_only_config`), and a conflicting `-t`/`-a`/
+  duration/trigger/stagger flag fails the export the way upstream does. An invalid
+  sidecar or flag warns and falls back (default transition, sidecar ignored) instead of
+  failing the export; an explicit `--animation-config` that does not exist also only
+  warns here (upstream exits 1).
 - Object animations target DeckCraft shape ids, which only exist once the commands run.
   When a slide has animation rows the export first writes the command file without them,
   runs a `deckcraft-cli run --print` probe, maps the probe answers back to the SVG groups
   (every `shape.insert` / `shape.freeform` / `insert.*` command answers with one id) and
   only then writes and runs the final script with the `animation.add` lines appended at
   the end of each slide's commands. `PROJECT/validation/<stem>.commands.txt` holds the
-  final text.
+  final text. Answers are the `command → json` lines of stdout; other stdout lines are
+  ignored and the answer count must equal the command count. An animated deck therefore
+  runs `deckcraft-cli` twice (probe + export). A probe that fails to run reports
+  `deckcraft-cli probe run failed`, writes the warnings file and exits 1; a probe whose
+  answers cannot be read warns and exports the deck without object animations.
 - A top-level `<g id>` group with several shapes gets one `animation.add` per shape: the
   first carries the row's Start mode, the rest join the same step with `start: withPrevious`
-  and the same delay/duration (DeckCraft has no SVG-group object to target).
+  and the same delay/duration (DeckCraft has no SVG-group object to target). A shape whose
+  probe answer carries no id is skipped with a warning. Two top-level `<g>` elements with
+  the same id keep today's last-one-wins mapping and warn that only the last group is
+  animated.
 
 ## Gaps and how they are closed
 
@@ -188,24 +201,40 @@ MVP from task:5932). `done` = emitted today; `gap` = not emitted, see the gap li
   authored page of the current generator emits one.
 - **Transition options**: `transition.effect_options` and the option behind a legacy
   transition alias (`wedge` → clock wedge, `diamond` → shape diamond, …) are not mapped to
-  DeckCraft's `option`; only `transition.set {kind, duration}` is emitted and a warning
-  is printed. DeckCraft's own kind defaults can differ from upstream's: `push` defaults
-  to `u` in DeckCraft while upstream defaults to `r`, and animation directions follow
-  DeckCraft's option letters (`wipe` `r` yields `filter="wipe(left)"`). `transition.sound`
-  is not mapped either (warning).
-- **`--kiosk`**: a presentation-level show setting (`presProps` kiosk) with no DeckCraft
-  command; it warns and still emits the `auto_advance` timings (`transition.timing
-  {after}` → `advTm`).
+  a per-slide `option`; the converter sends the option that reproduces the upstream
+  *default* preset (table above) and warns about the ignored sidecar options.
+  `transition.sound` is not mapped either (warning). DeckCraft kinds whose default still
+  differs from upstream and that have no option to match it: `box` (DeckCraft writes
+  `p14:prism dir="l" isInverted="1"`, upstream `<p:zoom/>`). Mapped default directions
+  were verified by exporting each kind and comparing the `<p:transition>` child with
+  upstream `pptx_transitions` specs; DeckCraft's option letters follow its own naming
+  (`wipe` `r` yields `filter="wipe(left)"`).
+- **`--kiosk`**: emitted as `show.setup {type: "kiosk", loop: true}` right after
+  `file.new`, which DeckCraft writes into `ppt/presProps.xml` as
+  `<p:showPr loop="1"><p:kiosk/>`. Upstream's `[KIOSK][WARNING]` for a slide with neither
+  auto-advance nor a slide-jump hyperlink is not reproduced; auto-advance timings still
+  come from `--auto-advance` / the sidecar (`transition.timing {after}` → `advTm`).
 - **Object-animation gaps**: `trigger_shape` rows, `animations.json` `morph` pairs
-  (DeckCraft Morph matches by shape name, not SVG group id), `effect_options` (direction,
-  amount, size, color) and the timing modifiers (`repeat_count`/`repeat_duration`,
+  (DeckCraft Morph matches by shape name, not SVG group id), `effect_options` other than
+  `direction` for `fly`/`wipe`/`split`/`strips` (amount, size, color, `font_name`,
+  `relative`, …), and the timing modifiers (`repeat_count`/`repeat_duration`,
   `auto_reverse`, `rewind`, `accelerate`, `decelerate`, `bounce_end`, `restart`,
   `after_effect`, per-row `sound`) warn; the row still plays with the DeckCraft default
-  option, a `trigger_shape` row is skipped. Upstream presets without a DeckCraft
-  counterpart (`entrance_crawl`, `entrance_plus`, `entrance_stretch`, `entrance_wedge`,
-  `entrance_ascend` and the 3D / credits / pinwheel presets, `exit_circle`, `exit_plus`,
-  `exit_wedge`, `emphasis_change_font`/`..._size`/`..._style`, …) warn and their row is
-  skipped while the slide's other rows stay. Path presets ignore `effect_options.relative`.
+  option, a `trigger_shape` row is skipped. `effect_options.direction` maps only where
+  DeckCraft offers a matching option (`fly`, `wipe`, `split`, `strips` and their exit
+  twins); a direction on `peek` warns and keeps the DeckCraft preset, which slides
+  (`slide(fromBottom)`, same motion direction) where upstream wipes (`wipe(up)` /
+  `wipe(down)`). Emphasis colour changes also use another `presetSubtype` in DeckCraft.
+  Upstream
+  presets without a DeckCraft counterpart (`entrance_crawl`, `entrance_plus`,
+  `entrance_stretch`, `entrance_wedge`, `entrance_ascend` and the 3D / credits / pinwheel
+  presets, `exit_circle`, `exit_plus`, `exit_wedge`, `emphasis_change_font`/`..._size`/
+  `..._style`, …) warn and their row is skipped while the slide's other rows stay. The
+  upstream `mixed`/`random` pools include `entrance_ascend` and `entrance_wedge`, so
+  about one row in eight of a `mixed`/`random` slide is skipped with that row-level
+  warning. Path presets ignore `effect_options.relative`. Direction options given at
+  slide/deck level (`defaults.animation.effect_options`, `slides.<stem>.animation`)
+  apply to every row that inherits them.
 - **Animation targets**: the converter does not detect `display:none` groups (see Hidden
   markers) and animates every named top-level `<g>` that is not chrome; a hyperlink-wrapped
   group is not excluded the way upstream checks triggers. Nested `<g id>` groups are not
