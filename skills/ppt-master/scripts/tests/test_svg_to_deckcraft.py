@@ -83,6 +83,8 @@ class ConverterParserTests(unittest.TestCase):
         self.assertIn(('format.align', {'align': 'center'}), self.commands)
         # The text box is anchored to the SVG baseline, not a default inset box.
         self.assertIn(('format.margins', {'left': 0, 'top': 0, 'right': 0, 'bottom': 0}), self.commands)
+        # SVG text never re-wraps: a narrow estimated box must not break the line.
+        self.assertIn(('format.wrap', {'on': False}), self.commands)
 
     def test_data_uri_image_becomes_picture(self) -> None:
         pictures = self._payloads('insert.picture')

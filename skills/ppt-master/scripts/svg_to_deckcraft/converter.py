@@ -437,6 +437,7 @@ class _PageConverter:
             'rect': self._box(left, y - size * 0.8, width, size * 1.2), 'text': content,
         })
         self._add('format.margins', {'left': 0, 'top': 0, 'right': 0, 'bottom': 0})
+        self._add('format.wrap', {'on': False})
         self._add('format.size', {'size': round(size * self.scale, 2)})
         family = props.get('font-family')
         if family:
