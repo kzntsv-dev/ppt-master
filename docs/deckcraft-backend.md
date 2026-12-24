@@ -60,8 +60,8 @@ MVP from task:5932). `done` = emitted today; `gap` = not emitted, see the gap li
 | `clipPath`, `mask`, `<use>`, `<marker>`, `<symbol>` | — | gap (skipped) |
 | `fill="none"` / gradient stroke on `<text>` | — | gap (text takes the default colour) |
 | groups / z-order | `arrange.group`, `arrange.reorder`, `arrange.bringToFront` | later task (document order is kept as authored) |
-| native chart slots | `insert.chart` + `chart.data` / `chart.options` | later task |
-| native table slots | `insert.table` + `table.*` | later task |
+| native chart slots | `insert.chart` + `chart.options` (title, legend, dataLabels, gridlines, textColor) + companion `insert.textBox` for metadata `notes` | done for `column`/`bar` (clustered, stacked), `area` (standard, stacked), `line` (standard), `pie`, `doughnut`, `radar`; data goes in `insert.chart` itself (`chart.data` not repeated); other types/groupings: **gap** — warning, fallback shapes kept |
+| native table slots | `insert.table` + `table.options` (header row, banding) + `table.borders` + `table.columnWidth`/`table.rowHeight` (from `column_widths`/`row_heights`) + `table.merge` (`row_span`/`col_span`) + `text.set {cell}` with `format.*` per cell | done for `ppt-master.semantic-table.v2` (defaults/cell styles expanded by `semantic_table.expand_semantic_table_payload`); table-wide colour/padding style fields: gap |
 | formulas (OMML) | — | **gap** — no equation command in DeckCraft 0.20.0; render to picture or text |
 | animations (entrance/emphasis/path/exit) | `animation.add` (OOXML path strings accepted) | later task |
 | slide transitions | `transition.set` (gallery: morph, fade, push, wipe, …) | later task |
@@ -111,6 +111,29 @@ MVP from task:5932). `done` = emitted today; `gap` = not emitted, see the gap li
   latin face. The converter has no deck language context, so `parse_font_family` is
   called without `language`: a Japanese deck whose stack names no CJK face gets the
   Chinese default `Microsoft YaHei` instead of the Japanese EA default.
+- **Chart types without a DeckCraft mapping**: `treemap`, `waterfall`, `funnel`,
+  `histogram`, `sunburst`, `boxWhisker`, `pareto` (ChartEx payload shapes: category
+  levels + root `values`, no `series[]`), `scatter`/`bubble`, `combo`, `stock`,
+  `radarMarkers`/`radarFilled`, `percentStacked*` groupings and `line` stacked. DeckCraft
+  0.20.0 accepts an unknown `insert.chart` type name silently (it becomes a clustered
+  column), so the converter keeps its own type map and, for any type outside it, prints
+  a warning and draws the group's SVG fallback shapes unchanged — no content is lost.
+- **Chart options not mapped**: `style.colors` (DeckCraft `chart.options palette` accepted
+  the payload list but wrote no colour into `chart1.xml`, so series keep the theme
+  accents), `plot_area`/manual layout, axis `minimum`/`maximum`/`major_unit`/`position`
+  (DeckCraft auto-fits), `show_value_axis_labels: false`, `gap_width`/`overlap`,
+  `line_style`/`marker_size`, `point_colors`, `style.chart_area_fill`/`plot_area_fill`,
+  and the axis/legend/title font sizes. `data_labels` maps to the single boolean
+  `dataLabels`, not to per-point labels, positions or number formats.
+- **Table style fields not mapped**: `header_fill`/`header_text`, `body_fill`/`body_text`/
+  `band_fill`, `padding`, `valign` at table level (only per-cell `valign`), per-side
+  `borders`, `lang`, `table_style_id`. DeckCraft's own table style (its first-row look
+  and borders) shows instead, so a fallback table drawn with a coloured header band
+  differs visually.
+- **Hidden markers**: upstream's `visible_active_native_markers` skips markers under
+  `display:none` or an empty clip; the converter walks the SVG tree as drawn and does
+  not check visibility, so a hidden marker would still become a native object. No
+  authored page of the current generator emits one.
 
 ## Verification gate
 
