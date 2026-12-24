@@ -915,7 +915,10 @@ class TransitionMappingTests(unittest.TestCase):
 
     def test_cli_transition_becomes_transition_set_with_duration(self) -> None:
         slide, settings = self._slide(SimpleNamespace(transition='push', transition_duration=1.5))
-        self.assertEqual(slide.commands, [('transition.set', {'kind': 'push', 'duration': 1500})])
+        self.assertEqual(
+            slide.commands,
+            [('transition.set', {'kind': 'push', 'duration': 1500, 'option': 'r'})],
+        )
         self.assertEqual(settings.warnings, [])
 
     def test_default_transition_is_fade_400_ms(self) -> None:
@@ -951,7 +954,7 @@ class TransitionMappingTests(unittest.TestCase):
         }
         slide, settings = self._slide(SimpleNamespace(), config)
         self.assertEqual(slide.commands, [
-            ('transition.set', {'kind': 'cover', 'duration': 1200}),
+            ('transition.set', {'kind': 'cover', 'duration': 1200, 'option': 'r'}),
             ('transition.timing', {'after': 0}),
         ])
         self.assertEqual(settings.warnings, [])
@@ -959,24 +962,57 @@ class TransitionMappingTests(unittest.TestCase):
     def test_cli_transition_beats_the_slide_effect_but_keeps_its_duration(self) -> None:
         config = {'version': 1, 'slides': {'p01': {'transition': {'effect': 'cover', 'duration': 1.2}}}}
         slide, _ = self._slide(SimpleNamespace(transition='push'), config)
-        self.assertEqual(slide.commands, [('transition.set', {'kind': 'push', 'duration': 1200})])
+        self.assertEqual(
+            slide.commands,
+            [('transition.set', {'kind': 'push', 'duration': 1200, 'option': 'r'})],
+        )
 
     def test_none_transition_keeps_only_the_auto_advance_timing(self) -> None:
         slide, _ = self._slide(SimpleNamespace(transition='none', auto_advance=3))
         self.assertEqual(slide.commands, [('transition.timing', {'after': 3000})])
 
-    def test_no_animations_emits_no_motion(self) -> None:
-        slide, _ = self._slide(SimpleNamespace(no_animations=True, transition='push', animation='auto'))
-        self.assertEqual(slide.commands, [])
+    def test_no_animations_keeps_the_sidecar_auto_advance(self) -> None:
+        config = {
+            'version': 1,
+            'defaults': {'transition': {'effect': 'wipe', 'duration': 2, 'auto_advance': 5}},
+            'slides': {'p01': {'transition': {'auto_advance': 3}, 'groups': {
+                'title': {'effect': 'entrance_fade'},
+            }}},
+        }
+        slide, settings = self._slide(SimpleNamespace(no_animations=True), config)
+        self.assertEqual(slide.commands, [('transition.timing', {'after': 3000})])
         self.assertEqual(slide.animations, [])
+        self.assertEqual(settings.warnings, [])
 
-    def test_kiosk_warns_about_the_missing_command(self) -> None:
+    def test_no_animations_rejects_motion_overrides(self) -> None:
+        for options in (
+            {'no_animations': True, 'transition': 'push'},
+            {'no_animations': True, 'transition_duration': 1.0},
+            {'no_animations': True, 'animation': 'auto'},
+            {'no_animations': True, 'animation_duration': 1.0},
+            {'no_animations': True, 'animation_trigger': 'on-click'},
+            {'no_animations': True, 'animation_stagger': 0.5},
+        ):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                self._slide(SimpleNamespace(**options))
+
+    def test_kiosk_emits_the_show_setup_command(self) -> None:
         slide, settings = self._slide(SimpleNamespace(kiosk=True, auto_advance=2))
         self.assertEqual(slide.commands, [
             ('transition.set', {'kind': 'fade', 'duration': 400}),
             ('transition.timing', {'after': 2000}),
         ])
-        self.assertTrue(any('kiosk' in warning for warning in settings.warnings))
+        self.assertEqual(settings.deck_commands, [('show.setup', {'type': 'kiosk', 'loop': True})])
+        self.assertEqual(settings.warnings, [])
+
+    def test_command_script_places_the_show_setup_after_file_new(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            project, page = _motion_page(tmp)
+            settings = resolve_motion(project, SimpleNamespace(kiosk=True))
+            script = build_script([page], motion=settings)
+        self.assertTrue(script.lines[0].startswith('file.new='))
+        self.assertEqual(script.lines[1], 'show.setup={"type":"kiosk","loop":true}')
+        self.assertTrue(script.lines[2].startswith('slide.new='))
 
     def test_transition_effect_options_warn_and_keep_the_kind(self) -> None:
         config = {
@@ -984,8 +1020,39 @@ class TransitionMappingTests(unittest.TestCase):
             'slides': {'p01': {'transition': {'effect': 'push', 'effect_options': {'direction': 'left'}}}},
         }
         slide, settings = self._slide(SimpleNamespace(), config)
-        self.assertEqual(slide.commands, [('transition.set', {'kind': 'push', 'duration': 400})])
+        self.assertEqual(
+            slide.commands,
+            [('transition.set', {'kind': 'push', 'duration': 400, 'option': 'r'})],
+        )
         self.assertTrue(any('effect_options' in warning for warning in slide.warnings + settings.warnings))
+
+    def test_transition_default_options_reproduce_the_upstream_preset(self) -> None:
+        cases = (
+            ('page_curl', 'pageCurlDouble', 'singleR'),
+            ('push', 'push', 'r'),
+            ('split', 'split', 'horzOut'),
+            ('reveal', 'reveal', 'smoothlyRight'),
+            ('shred', 'shred', 'stripsOut'),
+            ('fall_over', 'fallOver', 'r'),
+            ('wind', 'wind', 'r'),
+            ('pan', 'pan', 'r'),
+            ('ferris_wheel', 'ferris', 'r'),
+            ('orbit', 'orbit', 'r'),
+        )
+        for upstream, kind, option in cases:
+            with self.subTest(transition=upstream):
+                slide, settings = self._slide(SimpleNamespace(transition=upstream))
+                self.assertEqual(
+                    slide.commands,
+                    [('transition.set', {'kind': kind, 'duration': 400, 'option': option})],
+                )
+                self.assertEqual(settings.warnings, [])
+
+    def test_transition_without_an_upstream_option_difference_keeps_the_default(self) -> None:
+        for upstream, kind in (('fade', 'fade'), ('wipe', 'wipe'), ('blinds', 'blinds'), ('clock', 'clock')):
+            with self.subTest(transition=upstream):
+                slide, _ = self._slide(SimpleNamespace(transition=upstream))
+                self.assertEqual(slide.commands, [('transition.set', {'kind': kind, 'duration': 400})])
 
 
 class AnimationMappingTests(unittest.TestCase):
@@ -997,7 +1064,8 @@ class AnimationMappingTests(unittest.TestCase):
         slide, settings = self._slide(SimpleNamespace(animation='auto'))
         self.assertEqual([row.payload for row in slide.animations], [
             {'effect': 'fade', 'class': 'entrance', 'start': 'afterPrevious', 'duration': 400, 'delay': 0},
-            {'effect': 'wipe', 'class': 'entrance', 'start': 'afterPrevious', 'duration': 400, 'delay': 200},
+            {'effect': 'wipe', 'class': 'entrance', 'option': 't',
+             'start': 'afterPrevious', 'duration': 400, 'delay': 200},
         ])
         self.assertEqual([row.refs for row in slide.animations], [(0,), (1,)])
         self.assertEqual(settings.warnings + slide.warnings, [])
@@ -1046,6 +1114,73 @@ class AnimationMappingTests(unittest.TestCase):
         }
         slide, _ = self._slide(SimpleNamespace(), config)
         self.assertEqual([row.payload['effect'] for row in slide.animations], ['fade'])
+
+    def test_sidecar_effects_envelope_marks_the_group_explicit_without_a_deck_animation(self) -> None:
+        config = {
+            'version': 1,
+            'slides': {'p01': {'groups': {
+                'title': {'effects': [{'effect': 'entrance_fade', 'order': 1}]},
+                'chart': {'effects': [
+                    {'effect': 'entrance_zoom', 'order': 2, 'duration': 0.8},
+                    {'effect': 'exit_fade', 'order': 3},
+                ]},
+            }}},
+        }
+        slide, settings = self._slide(SimpleNamespace(), config)
+        self.assertEqual(
+            [(row.payload['effect'], row.payload['duration'], row.refs) for row in slide.animations],
+            [('fade', 400, (0,)), ('zoom', 800, (1,)), ('fadeOut', 400, (1,))],
+        )
+        self.assertEqual(settings.warnings + slide.warnings, [])
+
+    def test_animation_default_option_matches_the_upstream_preset(self) -> None:
+        for effect, option in (
+            ('entrance_split', 'vertIn'),
+            ('entrance_strips', 'ld'),
+            ('entrance_wipe', 't'),
+        ):
+            with self.subTest(effect=effect):
+                slide, settings = self._slide(SimpleNamespace(animation=effect))
+                self.assertEqual(
+                    [(row.payload['effect'], row.payload['option']) for row in slide.animations],
+                    [(slide.animations[0].payload['effect'], option)] * 2,
+                )
+                self.assertEqual(settings.warnings + slide.warnings, [])
+
+    def test_fly_direction_alias_maps_to_the_deckcraft_option(self) -> None:
+        slide, settings = self._slide(SimpleNamespace(animation='fly_left'))
+        self.assertEqual(
+            [(row.payload['effect'], row.payload['option']) for row in slide.animations],
+            [('fly', 'l'), ('fly', 'l')],
+        )
+        self.assertEqual(settings.warnings + slide.warnings, [])
+
+    def test_group_direction_option_maps_and_unmapped_options_warn(self) -> None:
+        config = {
+            'version': 1,
+            'slides': {'p01': {'groups': {
+                'title': {'effect': 'entrance_fly', 'effect_options': {'direction': 'right'}},
+                'chart': {'effect': 'emphasis_grow_shrink', 'effect_options': {'size': 150}},
+            }}},
+        }
+        slide, _ = self._slide(SimpleNamespace(), config)
+        self.assertEqual(
+            [(row.payload['effect'], row.payload.get('option')) for row in slide.animations],
+            [('fly', 'r'), ('growShrink', None)],
+        )
+        self.assertTrue(any(
+            'effect_options' in warning and 'size' in warning for warning in slide.warnings
+        ))
+
+    def test_duplicate_top_level_group_id_warns(self) -> None:
+        svg = _page(
+            '<g id="title"><text x="60" y="90" font-size="44" fill="#111111">A</text></g>'
+            '<g id="title"><rect x="100" y="200" width="200" height="80" fill="#336699"/></g>'
+        )
+        slide, _ = self._slide(SimpleNamespace(animation='auto'), svg=svg)
+        self.assertTrue(any(
+            'title' in warning and 'more than one' in warning for warning in slide.warnings
+        ))
 
     def test_unmapped_effect_warns_and_keeps_the_other_rows(self) -> None:
         config = {
@@ -1098,7 +1233,7 @@ class AnimationMappingTests(unittest.TestCase):
         self.assertEqual(payloads, [
             {'effect': 'fade', 'class': 'entrance', 'start': 'afterPrevious',
              'duration': 400, 'delay': 0, 'ids': [258]},
-            {'effect': 'wipe', 'class': 'entrance', 'start': 'afterPrevious',
+            {'effect': 'wipe', 'class': 'entrance', 'option': 't', 'start': 'afterPrevious',
              'duration': 400, 'delay': 200, 'ids': [259]},
         ])
 
@@ -1143,6 +1278,22 @@ class AnimationMappingTests(unittest.TestCase):
         self.assertTrue(any('repeat_count' in warning for warning in slide.warnings))
         self.assertTrue(any('after_effect' in warning for warning in slide.warnings))
 
+    def test_identical_warnings_are_reported_once_across_slides(self) -> None:
+        config = {'version': 1, 'defaults': {'transition': {
+            'effect': 'push', 'effect_options': {'direction': 'left'},
+        }}}
+        with tempfile.TemporaryDirectory() as tmp:
+            project, page = _motion_page(tmp, config=config)
+            second = page.with_name('p02.svg')
+            second.write_text(MOTION_SVG, encoding='utf-8')
+            settings = resolve_motion(project, SimpleNamespace())
+            warnings: list[str] = []
+            with redirect_stderr(io.StringIO()) as err:
+                build_script([page, second], warnings, settings)
+        self.assertEqual(len(warnings), 1)
+        self.assertIn('effect_options', warnings[0])
+        self.assertEqual(err.getvalue().count('effect_options'), 1)
+
     def test_probe_answers_map_shape_refs_to_ids(self) -> None:
         output = (
             'file.new → {"document":1,"slides":0}\n'
@@ -1153,6 +1304,40 @@ class AnimationMappingTests(unittest.TestCase):
         self.assertEqual(shape_ids_from_answers(output, 4, [2]), {0: 258})
         self.assertIsNone(shape_ids_from_answers(output, 5, [2]))
         self.assertIsNone(shape_ids_from_answers('not an answer line\n', 1, [0]))
+
+    def test_probe_answers_ignore_extra_stdout_lines(self) -> None:
+        output = (
+            'DeckCraft CLI 0.20.0\n'
+            'file.new → {"document":1,"slides":0}\n'
+            'slide.new → {"id":257,"index":0}\n'
+            'shape.insert → {"id":258}\n'
+            'format.wrap → null\n'
+        )
+        self.assertEqual(shape_ids_from_answers(output, 4, [2]), {0: 258})
+        self.assertIsNone(shape_ids_from_answers(output + 'shape.insert → oops\n', 4, [2]))
+
+    def test_render_warns_when_a_shape_id_is_missing(self) -> None:
+        svg = _page(
+            '<g id="title">'
+            '<rect x="10" y="10" width="100" height="50" fill="#123456"/>'
+            '<text x="60" y="90" font-size="44" fill="#111111">Title</text>'
+            '</g>'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            project, page = _motion_page(tmp, svg=svg)
+            settings = resolve_motion(project, SimpleNamespace(animation='auto'))
+            script = build_script([page], motion=settings)
+            warnings: list[str] = []
+            text = script.render({0: 258}, warnings)
+        self.assertEqual(len(warnings), 1)
+        self.assertIn('DeckCraft shape id', warnings[0])
+        self.assertEqual(
+            [line for line in text.splitlines() if line.startswith('animation.add=')],
+            ['animation.add=' + json.dumps({
+                'effect': 'fade', 'class': 'entrance', 'start': 'afterPrevious',
+                'duration': 400, 'delay': 0, 'ids': [258],
+            }, separators=(',', ':'))],
+        )
 
 
 class ExportMotionTests(unittest.TestCase):
@@ -1191,6 +1376,70 @@ class ExportMotionTests(unittest.TestCase):
                 slide = archive.read('ppt/slides/slide1.xml').decode('utf-8')
         self.assertIn('advTm="2500"', slide)
         self.assertNotIn('<p:push', slide)
+
+    @unittest.skipUnless(find_deckcraft_cli(), 'deckcraft-cli not found in PATH')
+    def test_probe_failure_is_reported_and_keeps_the_warnings_file(self) -> None:
+        from unittest import mock
+
+        config = {'version': 1, 'slides': {'p01': {'transition': {'effect': 'bogus'}}}}
+        with tempfile.TemporaryDirectory() as tmp:
+            project, _ = _motion_page(tmp, config=config)
+            failed = subprocess.CompletedProcess([], 1, '', 'probe exploded')
+            err = io.StringIO()
+            with mock.patch('svg_to_deckcraft.subprocess.run', return_value=failed):
+                with redirect_stderr(err):
+                    rc = export_deckcraft(project, SimpleNamespace(
+                        output=None, source=None, animation='auto',
+                    ))
+            warning_file = project / 'validation' / 'demo_DECKCRAFT.warnings.txt'
+            self.assertEqual(rc, 1)
+            self.assertIn('probe', err.getvalue())
+            self.assertTrue(warning_file.is_file())
+            self.assertIn('bogus', warning_file.read_text(encoding='utf-8'))
+
+    def test_no_animations_conflict_fails_before_running_deckcraft(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            project, _ = _motion_page(tmp)
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rc = export_deckcraft(project, SimpleNamespace(
+                    output=None, source=None, no_animations=True, transition='push',
+                ))
+            self.assertFalse((project / 'validation' / 'demo_DECKCRAFT.commands.txt').exists())
+        self.assertEqual(rc, 1)
+        self.assertIn('--no-animations', err.getvalue())
+
+    @unittest.skipUnless(find_deckcraft_cli(), 'deckcraft-cli not found in PATH')
+    def test_kiosk_export_writes_the_kiosk_show_setting(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            project, _ = _motion_page(tmp)
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rc = export_deckcraft(project, SimpleNamespace(
+                    output=None, source=None, kiosk=True, auto_advance=2,
+                ))
+            self.assertEqual(rc, 0, err.getvalue())
+            with zipfile.ZipFile(project / 'exports' / 'demo_DECKCRAFT.pptx') as archive:
+                pres = archive.read('ppt/presProps.xml').decode('utf-8')
+                slide = archive.read('ppt/slides/slide1.xml').decode('utf-8')
+        self.assertIn('<p:kiosk/>', pres)
+        self.assertIn('loop="1"', pres)
+        self.assertIn('advTm="2000"', slide)
+
+    @unittest.skipUnless(find_deckcraft_cli(), 'deckcraft-cli not found in PATH')
+    def test_transition_default_option_is_written_into_the_slide_xml(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            project, _ = _motion_page(tmp)
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rc = export_deckcraft(project, SimpleNamespace(
+                    output=None, source=None, transition='page_curl',
+                ))
+            self.assertEqual(rc, 0, err.getvalue())
+            with zipfile.ZipFile(project / 'exports' / 'demo_DECKCRAFT.pptx') as archive:
+                slide = archive.read('ppt/slides/slide1.xml').decode('utf-8')
+        self.assertIn('prst="pageCurlSingle"', slide)
+        self.assertIn('invX="1"', slide)
 
     @unittest.skipUnless(find_deckcraft_cli(), 'deckcraft-cli not found in PATH')
     def test_invalid_sidecar_warns_but_the_export_succeeds(self) -> None:

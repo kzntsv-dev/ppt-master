@@ -24,6 +24,7 @@ Dependencies:
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -45,6 +46,8 @@ from pptx_transitions import (
     validate_seconds,
 )
 from svg_to_pptx.animation_config import (
+    advance_only_config,
+    animation_group_effect_entries,
     load_animation_config,
     ordered_animation_effects,
     resolve_slide_animation_config,
@@ -104,6 +107,37 @@ _TRANSITIONS = {
     'window': 'window',
     'orbit': 'orbit',
     'fly_through': 'flythrough',
+}
+
+# DeckCraft `transition.set.option` needed so the exported `<p:transition>` matches
+# the upstream default preset (verified on deckcraft-cli 0.20.0 by exporting each
+# kind and comparing the resulting XML with upstream `pptx_transitions` specs:
+# push `r`, cover/uncover/vortex/cube/orbit `l`, pan `u`, wind/airplane/origami
+# extra `invX="1"`, ...). Kinds not listed already default to the upstream preset.
+_TRANSITION_OPTIONS = {
+    'push': 'r',
+    'split': 'horzOut',
+    'reveal': 'smoothlyRight',
+    'uncover': 'r',
+    'cover': 'r',
+    'fallOver': 'r',
+    'drape': 'r',
+    'peelOff': 'r',
+    'wind': 'r',
+    'airplane': 'r',
+    'origami': 'r',
+    'pageCurlDouble': 'singleR',
+    'shred': 'stripsOut',
+    'vortex': 'r',
+    'switch': 'r',
+    'flip': 'r',
+    'gallery': 'r',
+    'cube': 'r',
+    'pan': 'r',
+    'ferris': 'r',
+    'conveyor': 'r',
+    'rotate': 'r',
+    'orbit': 'r',
 }
 
 # Upstream canonical object-animation key -> (DeckCraft effect id, class).
@@ -175,6 +209,42 @@ _START = {
     'with-previous': 'withPrevious',
     'after-previous': 'afterPrevious',
 }
+
+# DeckCraft effect id -> {upstream effect_options.direction -> `animation.add.option`}
+# (verified on deckcraft-cli 0.20.0 by exporting every option and comparing the
+# `animEffect filter` with the upstream preset rowXml). Effects missing here have
+# no DeckCraft direction option for the same filter (peek slides instead of wipes).
+_DIRECTION_OPTIONS = {
+    'fly': {
+        'up': 't', 'right': 'r', 'down': 'b', 'left': 'l',
+        'up_left': 'lt', 'up_right': 'rt', 'down_right': 'rb', 'down_left': 'lb',
+    },
+    'flyOut': {
+        'up': 't', 'right': 'r', 'down': 'b', 'left': 'l',
+        'up_left': 'lt', 'up_right': 'rt', 'down_right': 'rb', 'down_left': 'lb',
+    },
+    'wipe': {'up': 'b', 'down': 't', 'left': 'r', 'right': 'l'},
+    'wipeOut': {'up': 'b', 'down': 't', 'left': 'r', 'right': 'l'},
+    'split': {
+        'horizontal_in': 'horzIn', 'horizontal_out': 'horzOut',
+        'vertical_in': 'vertIn', 'vertical_out': 'vertOut',
+    },
+    'splitOut': {
+        'horizontal_in': 'horzIn', 'horizontal_out': 'horzOut',
+        'vertical_in': 'vertIn', 'vertical_out': 'vertOut',
+    },
+    'strips': {'up_left': 'lu', 'up_right': 'ru', 'down_right': 'rd', 'down_left': 'ld'},
+    'stripsOut': {'up_left': 'lu', 'up_right': 'ru', 'down_right': 'rd', 'down_left': 'ld'},
+}
+# DeckCraft's own default option differs from the upstream preset default for these.
+_DEFAULT_OPTIONS = {
+    'wipe': 't',
+    'wipeOut': 't',
+    'split': 'vertIn',
+    'splitOut': 'vertIn',
+    'strips': 'ld',
+    'stripsOut': 'ld',
+}
 # Upstream timing/media fields DeckCraft's animation.add has no slot for.
 _UNMAPPED_ANIMATION_FIELDS = (
     'repeat_count', 'repeat_duration', 'auto_reverse', 'rewind', 'accelerate',
@@ -217,6 +287,8 @@ class MotionSettings:
     cli_overrides: dict[str, bool] = field(default_factory=dict)
     config: dict[str, Any] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
+    # deck-level commands that go right after `file.new` (e.g. show.setup)
+    deck_commands: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
 
 
 def _section(config: dict[str, Any], key: str) -> dict[str, Any]:
@@ -272,6 +344,44 @@ def _deckcraft_effect(effect: str, warnings: list[str]) -> dict[str, str] | None
     return None
 
 
+def _effect_option(
+    deckcraft_effect: str,
+    options: dict[str, Any],
+    warnings: list[str],
+    group_id: str,
+) -> str | None:
+    """DeckCraft `option` for an upstream direction; warn about the options it cannot carry."""
+    direction = options.get('direction')
+    option = None
+    if direction is not None:
+        option = _DIRECTION_OPTIONS.get(deckcraft_effect, {}).get(str(direction))
+    handled = {'direction'} if option is not None else set()
+    unmapped = sorted(set(options) - handled)
+    if unmapped:
+        warnings.append(
+            f'animation effect_options {", ".join(unmapped)} for group {group_id!r} '
+            'are not mapped; the DeckCraft default option is used',
+        )
+    return option or _DEFAULT_OPTIONS.get(deckcraft_effect)
+
+
+def _explicit_groups(groups_cfg: dict[str, Any], slide_name: str) -> bool:
+    """Upstream explicit-group rule: one of the group's rows names a non-none effect."""
+    for group_id, cfg in groups_cfg.items():
+        if not isinstance(cfg, dict):
+            continue
+        path = (
+            f'slides[{json.dumps(slide_name, ensure_ascii=False)}]'
+            f'.groups[{json.dumps(str(group_id), ensure_ascii=False)}]'
+        )
+        if any(
+            entry.get('effect') != 'none' and 'effect' in entry
+            for _path, entry in animation_group_effect_entries(cfg, path=path)
+        ):
+            return True
+    return False
+
+
 def resolve_motion(project_path: Path, options: Any) -> MotionSettings:
     """Resolve CLI flags and the project's animations.json into motion settings.
 
@@ -286,20 +396,35 @@ def resolve_motion(project_path: Path, options: Any) -> MotionSettings:
         return getattr(options, name, None)
 
     no_animations = bool(option('no_animations'))
+    if no_animations:
+        # Upstream refuses to combine --no-animations with explicit motion flags.
+        if any(
+            option(name) is not None
+            for name in (
+                'transition', 'transition_duration', 'animation',
+                'animation_duration', 'animation_trigger', 'animation_stagger',
+            )
+        ):
+            raise ValueError(
+                '--no-animations cannot be combined with transition or '
+                'object-animation overrides',
+            )
     config: dict[str, Any] = {}
-    if not no_animations:
-        try:
-            loaded = load_animation_config(project_path, option('animation_config'))
-        except (OSError, ValueError) as exc:
-            warnings.append(f'animations.json: {exc}; motion config ignored')
-            loaded = None
-        if loaded:
-            errors = validate_transition_config(loaded) + validate_animation_config_errors(loaded)
-            if errors:
-                warnings.extend(errors)
-                warnings.append('animations.json ignored because of the errors above')
-            else:
-                config = loaded
+    try:
+        loaded = load_animation_config(project_path, option('animation_config'))
+    except (OSError, ValueError) as exc:
+        warnings.append(f'animations.json: {exc}; motion config ignored')
+        loaded = None
+    if loaded and no_animations:
+        # Upstream keeps the sidecar's auto_advance timings when motion is off.
+        loaded = advance_only_config(loaded)
+    if loaded:
+        errors = validate_transition_config(loaded) + validate_animation_config_errors(loaded)
+        if errors:
+            warnings.extend(errors)
+            warnings.append('animations.json ignored because of the errors above')
+        else:
+            config = loaded
     settings.config = config
 
     settings.cli_overrides = {
@@ -346,9 +471,9 @@ def resolve_motion(project_path: Path, options: Any) -> MotionSettings:
             warnings.append(f'{exc}; slide auto-advance dropped')
 
     if bool(option('kiosk')):
-        warnings.append(
-            '--kiosk show setting has no DeckCraft command; auto-advance timings still apply',
-        )
+        # DeckCraft writes it to ppt/presProps.xml as
+        # `<p:showPr loop="1"><p:kiosk/>`.
+        settings.deck_commands.append(('show.setup', {'type': 'kiosk', 'loop': True}))
 
     requested = option('animation')
     if requested is None:
@@ -438,7 +563,11 @@ def _slide_transition(settings: MotionSettings, transition_cfg: dict[str, Any], 
             warnings.append(f'transition sound {sound!r} is not mapped (no DeckCraft command used here)')
             break
     if kind is not None:
-        slide.commands.append(('transition.set', {'kind': kind, 'duration': duration_ms}))
+        payload: dict[str, Any] = {'kind': kind, 'duration': duration_ms}
+        option = _TRANSITION_OPTIONS.get(kind)
+        if option:
+            payload['option'] = option
+        slide.commands.append(('transition.set', payload))
     if advance_ms is not None:
         slide.commands.append(('transition.timing', {'after': advance_ms}))
 
@@ -448,7 +577,7 @@ def _slide_animation_settings(
     slide_cfg: dict[str, Any],
     warnings: list[str],
 ) -> tuple[str | None, dict[str, Any], int, int, str]:
-    """Slide-level animation effect, stagger/trigger/duration, per the upstream rules."""
+    """Slide-level animation effect, options, stagger/trigger/duration, per the upstream rules."""
     raw_slide = slide_cfg.get('animation')
     if raw_slide is not None and not isinstance(raw_slide, dict):
         warnings.append('animations.json slide animation must be an object; ignored')
@@ -465,12 +594,12 @@ def _slide_animation_settings(
         else resolved_cfg.get('effect', settings.animation)
     )
     try:
-        effect, _options = normalize_animation_effect_request(
+        effect, options = normalize_animation_effect_request(
             raw_effect, resolved_cfg.get('effect_options'), allow_none=True, allow_modes=True,
         )
     except ValueError as exc:
         warnings.append(f'animation effect: {exc}; object animations skipped for this slide')
-        effect = None
+        effect, options = None, {}
 
     duration_ms = settings.animation_duration_ms
     if not settings.cli_overrides.get('animation_duration') and 'duration' in anim_cfg:
@@ -494,7 +623,7 @@ def _slide_animation_settings(
             trigger = normalize_animation_trigger(anim_cfg['trigger'])
         except ValueError as exc:
             warnings.append(f'{exc}; used {trigger}')
-    return effect, resolved_cfg, duration_ms, stagger_ms, trigger
+    return effect, options, duration_ms, stagger_ms, trigger
 
 
 def _slide_animations(
@@ -519,7 +648,14 @@ def _slide_animations(
     targets = [group for group in plan.groups if not group.chrome or group.id in groups_cfg]
     if not targets and not plan.groups and 0 < len(plan.primitives) <= _PRIMITIVE_FALLBACK_CAP:
         targets = list(plan.primitives)
-    target_ids = {target.id for target in targets}
+    target_ids: set[str] = set()
+    for target in targets:
+        if target.id in target_ids:
+            warnings.append(
+                f'animation target id {target.id!r} is used by more than one group; '
+                'every row that names it animates the last group only',
+            )
+        target_ids.add(target.id)
     for group_id in groups_cfg:
         if group_id not in target_ids:
             warnings.append(
@@ -528,13 +664,12 @@ def _slide_animations(
     if not targets:
         return offset
 
-    effect, resolved_cfg, duration_ms, stagger_ms, trigger = _slide_animation_settings(
+    effect, slide_options, duration_ms, stagger_ms, trigger = _slide_animation_settings(
         settings, slide_cfg, warnings,
     )
-    explicit_groups = any(isinstance(cfg, dict) and 'effect' in cfg for cfg in groups_cfg.values())
-    if effect is None and not explicit_groups:
-        return offset
     try:
+        if effect is None and not _explicit_groups(groups_cfg, slide_name):
+            return offset
         rows = ordered_animation_effects(
             [target.id for target in targets], slide_name, groups_cfg, effect,
         )
@@ -557,14 +692,36 @@ def _slide_animations(
                 'not mapped, row skipped',
             )
             continue
-        raw_effect = row.effect if 'effect' in group_cfg else None
-        if raw_effect in ANIMATION_MODES:
-            upstream = pick_animation_effect(
-                str(raw_effect), seq_idx, offset, group_id=row.group_id, rng=rng,
-            )
-        elif raw_effect:
-            upstream = str(raw_effect)
+        if 'effect' in group_cfg:
+            try:
+                upstream_request, effect_options = normalize_animation_effect_request(
+                    group_cfg['effect'], group_cfg.get('effect_options'),
+                    allow_none=True, allow_modes=True,
+                )
+            except ValueError as exc:
+                warnings.append(f'animation effect: {exc}; row skipped for group {row.group_id!r}')
+                continue
+            if upstream_request in ANIMATION_MODES:
+                upstream = pick_animation_effect(
+                    str(upstream_request), seq_idx, offset, group_id=row.group_id, rng=rng,
+                )
+                effect_options = {}
+            else:
+                upstream = str(upstream_request)
         else:
+            if 'effect_options' in group_cfg:
+                try:
+                    _effect, effect_options = normalize_animation_effect_request(
+                        effect, group_cfg['effect_options'],
+                        allow_none=True, allow_modes=True,
+                    )
+                except ValueError as exc:
+                    warnings.append(
+                        f'animation effect: {exc}; row skipped for group {row.group_id!r}',
+                    )
+                    continue
+            else:
+                effect_options = slide_options
             upstream = pick_animation_effect(
                 str(effect), seq_idx, offset, group_id=row.group_id, rng=rng,
             )
@@ -596,21 +753,19 @@ def _slide_animations(
             except ValueError as exc:
                 warnings.append(f'{exc}; used {duration_ms} ms')
         main_count += 1
-        if group_cfg.get('effect_options') or (resolved_cfg.get('effect_options') and raw_effect is None):
-            warnings.append(
-                f'animation effect_options for group {row.group_id!r} are not mapped; '
-                'the DeckCraft default option is used',
-            )
         mapped = _deckcraft_effect(upstream, warnings)
         target = by_id.get(row.group_id)
         if mapped is None or target is None or not target.refs:
             continue
-        payload = {
+        payload: dict[str, Any] = {
             **mapped,
             'start': _START[resolved_trigger],
             'duration': item_duration,
             'delay': delay_ms,
         }
+        option = _effect_option(mapped['effect'], effect_options, warnings, row.group_id)
+        if option:
+            payload['option'] = option
         slide.animations.append(AnimationRequest(payload, target.refs))
 
     if effect == 'mixed':

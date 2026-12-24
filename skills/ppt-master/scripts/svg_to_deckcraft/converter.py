@@ -1068,7 +1068,12 @@ def convert_svg(svg_text: str, base_dir: Path | None = None) -> PagePlan:
     return _PageConverter(root, base_dir).convert()
 
 
-def _warn(page_name: str, message: str, warnings: list[str] | None) -> None:
+def _warn(page_name: str, message: str, warnings: list[str] | None,
+          seen: set[str] | None = None) -> None:
+    if seen is not None:
+        if message in seen:
+            return
+        seen.add(message)
     print(f'Warning: deckcraft converter, {page_name}: {message}', file=sys.stderr)
     if warnings is not None:
         warnings.append(f'{page_name}: {message}')
@@ -1097,6 +1102,11 @@ class CommandScript:
                         if warnings is not None:
                             warnings.append(f'{page_name}: animation skipped, DeckCraft shape id unknown')
                         continue
+                    if len(ids) < len(row.refs) and warnings is not None:
+                        warnings.append(
+                            f'{page_name}: animation row lost {len(row.refs) - len(ids)} shape(s) '
+                            'with no DeckCraft shape id',
+                        )
                     additions.append(_line('animation.add', {**row.payload, 'ids': [ids[0]]}))
                     for shape_id in ids[1:]:
                         # Extra shapes of one SVG group join the group's animation step.
@@ -1113,6 +1123,7 @@ def build_script(pages: list[Path], warnings: list[str] | None = None,
     lines: list[str] = []
     shape_lines: list[int] = []
     animations: list[tuple[int, str, list[AnimationRequest]]] = []
+    seen_warnings: set[str] = set()
     rng: random.Random | None = None
     offset = 0
     if motion is not None:
@@ -1125,12 +1136,14 @@ def build_script(pages: list[Path], warnings: list[str] | None = None,
     for index, page in enumerate(pages):
         plan = convert_svg(page.read_text(encoding='utf-8'), page.parent)
         for warning in plan.warnings:
-            _warn(page.name, warning, warnings)
+            _warn(page.name, warning, warnings, seen_warnings)
         if index == 0:
             opening: dict[str, Any] = {'blank': True}
             if abs(plan.size[1] - SLIDE_HEIGHT) > 0.01:
                 opening['size'] = list(plan.size)
             lines.append(_line('file.new', opening))
+            if motion is not None:
+                lines.extend(_line(command, payload) for command, payload in motion.deck_commands)
         lines.append(_line('slide.new', {'layout': 'blank'}))
         base = len(lines)
         shape_base = len(shape_lines)
@@ -1139,7 +1152,7 @@ def build_script(pages: list[Path], warnings: list[str] | None = None,
         if motion is not None:
             slide, offset = slide_motion(motion, page.stem, plan, rng, offset)
             for warning in slide.warnings:
-                _warn(page.name, warning, warnings)
+                _warn(page.name, warning, warnings, seen_warnings)
             lines.extend(_line(command, payload) for command, payload in slide.commands)
             if slide.animations:
                 animations.append((len(lines), page.name, [
@@ -1151,18 +1164,22 @@ def build_script(pages: list[Path], warnings: list[str] | None = None,
 
 def shape_ids_from_answers(output: str, command_count: int,
                            shape_lines: list[int]) -> dict[int, int] | None:
-    """Map shape refs to DeckCraft ids from a `deckcraft-cli run --print` transcript."""
-    lines = output.splitlines()
-    if len(lines) != command_count:
-        return None
+    """Map shape refs to DeckCraft ids from a `deckcraft-cli run --print` transcript.
+
+    Answers are the `command → json` lines; any other stdout line (banner, progress)
+    is ignored, and a malformed answer line fails the whole probe.
+    """
     answers: list[Any] = []
-    for line in lines:
-        if ' → ' not in line:
-            return None
+    for line in output.splitlines():
+        _, separator, tail = line.partition(' → ')
+        if not separator:
+            continue
         try:
-            answers.append(json.loads(line.split(' → ', 1)[1]))
+            answers.append(json.loads(tail))
         except ValueError:
             return None
+    if len(answers) != command_count:
+        return None
     ids: dict[int, int] = {}
     for ref, line_index in enumerate(shape_lines):
         answer = answers[line_index]

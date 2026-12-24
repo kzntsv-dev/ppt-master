@@ -96,11 +96,23 @@ def export_deckcraft(project_path: Path, options: Any) -> int:
     # Diagnostics stay in the project's validation/ tree, not next to the deliverable.
     command_file = project_path / 'validation' / f'{pptx_path.stem}.commands.txt'
     command_file.parent.mkdir(parents=True, exist_ok=True)
-    motion = resolve_motion(project_path, options)
+    warning_file = command_file.with_name(f'{pptx_path.stem}.warnings.txt')
+    try:
+        motion = resolve_motion(project_path, options)
+    except ValueError as exc:
+        print(f'Error: DeckCraft backend: {exc}', file=sys.stderr)
+        return 1
     warnings: list[str] = []
     for warning in motion.warnings:
         print(f'Warning: deckcraft converter: {warning}', file=sys.stderr)
         warnings.append(warning)
+
+    def write_warnings() -> None:
+        if warnings:
+            warning_file.write_text('\n'.join(warnings) + '\n', encoding='utf-8')
+        elif warning_file.exists():
+            warning_file.unlink()
+
     try:
         script = build_script(pages, warnings, motion)
     except (OSError, ValueError) as exc:
@@ -108,15 +120,18 @@ def export_deckcraft(project_path: Path, options: Any) -> int:
     command_file.write_text(script.render(), encoding='utf-8')
     if script.animations:
         # Object animations target DeckCraft shape ids, which only exist once the
-        # commands run; a --print probe run reads them back before the real export.
+        # commands run; a --print probe run reads them back before the real export
+        # (a second full CLI run for every animated deck).
         probe = subprocess.run(
             [cli, 'run', '--cmd-file', str(command_file.resolve()), '--print'],
             capture_output=True, text=True, encoding='utf-8', errors='replace',
         )
         if probe.returncode != 0:
             detail = (probe.stderr or probe.stdout).strip()
+            warnings.append(f'DeckCraft backend: probe run failed (exit {probe.returncode}): {detail}')
+            write_warnings()
             print(
-                f'Error: deckcraft-cli run failed (exit {probe.returncode}): {detail}',
+                f'Error: deckcraft-cli probe run failed (exit {probe.returncode}): {detail}',
                 file=sys.stderr,
             )
             return 1
@@ -129,11 +144,7 @@ def export_deckcraft(project_path: Path, options: Any) -> int:
             print(f'Warning: deckcraft converter: {warnings[-1]}', file=sys.stderr)
         else:
             command_file.write_text(script.render(shape_ids, warnings), encoding='utf-8')
-    warning_file = command_file.with_name(f'{pptx_path.stem}.warnings.txt')
-    if warnings:
-        warning_file.write_text('\n'.join(warnings) + '\n', encoding='utf-8')
-    elif warning_file.exists():
-        warning_file.unlink()
+    write_warnings()
     result = subprocess.run(
         [
             cli, 'run', '--cmd-file', str(command_file.resolve()),
