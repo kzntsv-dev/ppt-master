@@ -8,7 +8,9 @@ in docs/deckcraft-backend.md. Primitives (shapes, text, images, fills, strokes,
 effects, rotation) plus the `data-pptx-replace-with` chart/table groups, which
 become native DeckCraft charts and tables instead of their fallback shapes.
 Slide transitions and object animations are resolved by `svg_to_deckcraft.motion`
-from the CLI flags and the project's `animations.json`.
+from the CLI flags and the project's `animations.json`; page narration audio is
+resolved by `svg_to_deckcraft.narration` from the `--recorded-narration` /
+`--narration-audio-dir` flags.
 
 Usage:
     Imported by `svg_to_deckcraft.export_deckcraft`; not a standalone CLI.
@@ -61,6 +63,7 @@ from svg_to_pptx.semantic_markers import is_static_page_frame  # noqa: E402
 from semantic_table import expand_semantic_table_payload  # noqa: E402
 from svg_to_pptx.native_objects.table import _table_header_rows  # noqa: E402
 from svg_to_deckcraft.motion import AnimationRequest, slide_motion  # noqa: E402
+from svg_to_deckcraft.narration import slide_narration  # noqa: E402
 from text_measure import measure_text  # noqa: E402
 
 SLIDE_WIDTH = 960.0
@@ -1118,8 +1121,13 @@ class CommandScript:
 
 
 def build_script(pages: list[Path], warnings: list[str] | None = None,
-                 motion: Any = None) -> CommandScript:
-    """Convert the SVG pages into DeckCraft commands plus the pending motion rows."""
+                 motion: Any = None, narration: Any = None) -> CommandScript:
+    """Convert the SVG pages into DeckCraft commands plus the pending motion rows.
+
+    `narration` (`svg_to_deckcraft.narration.NarrationSettings`) appends each page's
+    `insert.audio` / `media.options` / narration `transition.timing` after its shapes
+    and `transition.set`, so a narrated page's advance time wins over `--auto-advance`.
+    """
     lines: list[str] = []
     shape_lines: list[int] = []
     animations: list[tuple[int, str, list[AnimationRequest]]] = []
@@ -1149,16 +1157,26 @@ def build_script(pages: list[Path], warnings: list[str] | None = None,
         shape_base = len(shape_lines)
         shape_lines.extend(base + command_index for command_index in plan.shape_commands)
         lines.extend(_line(command, payload) for command, payload in plan.commands)
+        transition_ms = 0
         if motion is not None:
             slide, offset = slide_motion(motion, page.stem, plan, rng, offset)
             for warning in slide.warnings:
                 _warn(page.name, warning, warnings, seen_warnings)
             lines.extend(_line(command, payload) for command, payload in slide.commands)
-            if slide.animations:
-                animations.append((len(lines), page.name, [
-                    AnimationRequest(row.payload, tuple(shape_base + ref for ref in row.refs))
-                    for row in slide.animations
-                ]))
+            transition_ms = next((
+                payload.get('duration', 0)
+                for command, payload in slide.commands if command == 'transition.set'
+            ), 0)
+        if narration is not None:
+            audio = slide_narration(narration, page.stem, transition_ms)
+            for warning in audio.warnings:
+                _warn(page.name, warning, warnings, seen_warnings)
+            lines.extend(_line(command, payload) for command, payload in audio.commands)
+        if motion is not None and slide.animations:
+            animations.append((len(lines), page.name, [
+                AnimationRequest(row.payload, tuple(shape_base + ref for ref in row.refs))
+                for row in slide.animations
+            ]))
     return CommandScript(lines, shape_lines, animations)
 
 

@@ -34,6 +34,7 @@ if str(_SCRIPTS_DIR) not in sys.path:
 from svg_to_pptx.pptx_package.discovery import find_svg_files  # noqa: E402
 from svg_to_deckcraft.converter import build_script, shape_ids_from_answers  # noqa: E402
 from svg_to_deckcraft.motion import resolve_motion  # noqa: E402
+from svg_to_deckcraft.narration import resolve_narration  # noqa: E402
 
 
 class DeckcraftBackendError(RuntimeError):
@@ -102,8 +103,13 @@ def export_deckcraft(project_path: Path, options: Any) -> int:
     except ValueError as exc:
         print(f'Error: DeckCraft backend: {exc}', file=sys.stderr)
         return 1
+    try:
+        narration = resolve_narration(project_path, options, pages)
+    except ValueError as exc:
+        print(f'Error: DeckCraft backend: {exc}', file=sys.stderr)
+        return 1
     warnings: list[str] = []
-    for warning in motion.warnings:
+    for warning in [*motion.warnings, *narration.warnings]:
         print(f'Warning: deckcraft converter: {warning}', file=sys.stderr)
         warnings.append(warning)
 
@@ -114,7 +120,7 @@ def export_deckcraft(project_path: Path, options: Any) -> int:
             warning_file.unlink()
 
     try:
-        script = build_script(pages, warnings, motion)
+        script = build_script(pages, warnings, motion, narration)
     except (OSError, ValueError) as exc:
         raise DeckcraftBackendError(f'DeckCraft backend: cannot convert SVG pages: {exc}') from exc
     command_file.write_text(script.render(), encoding='utf-8')

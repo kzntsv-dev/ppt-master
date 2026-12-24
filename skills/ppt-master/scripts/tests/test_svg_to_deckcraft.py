@@ -13,6 +13,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import wave
 import zipfile
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -30,6 +31,11 @@ from svg_to_deckcraft.converter import (  # noqa: E402
     shape_ids_from_answers,
 )
 from svg_to_deckcraft.motion import resolve_motion, slide_motion  # noqa: E402
+from svg_to_deckcraft.narration import (  # noqa: E402
+    audio_duration,
+    resolve_narration,
+    slide_narration,
+)
 from text_measure import measure_text  # noqa: E402
 
 
@@ -1476,6 +1482,240 @@ class ExportMotionTests(unittest.TestCase):
             warning_file = project / 'validation' / 'demo_DECKCRAFT.warnings.txt'
             self.assertTrue(warning_file.is_file(), err.getvalue())
             self.assertIn('animations.json', warning_file.read_text(encoding='utf-8'))
+
+
+MP3_FRAME_SECONDS = 1152 / 44100
+AUDIO_MARKER_RECT = [-36.0, -36.0, 36.0, 36.0]
+MEDIA_OPTIONS = {'autoplay': True, 'acrossSlides': False, 'hide': True}
+
+
+def _mp3_frames(count: int) -> bytes:
+    """`count` MPEG1 Layer III 128 kbps 44.1 kHz frames (417 bytes each, no audio payload)."""
+    return (b'\xff\xfb\x90\xc0' + b'\x00' * 413) * count
+
+
+def _wav_bytes(seconds: float, rate: int = 24000) -> bytes:
+    buffer = io.BytesIO()
+    with wave.open(buffer, 'wb') as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(rate)
+        handle.writeframes(b'\x00\x00' * int(seconds * rate))
+    return buffer.getvalue()
+
+
+def _narration_project(tmp: str, pages: tuple[str, ...] = ('p01.svg',),
+                       audio: dict[str, bytes] | None = None) -> tuple[Path, list[Path]]:
+    project = Path(tmp) / 'demo'
+    svg_dir = project / 'svg_output'
+    svg_dir.mkdir(parents=True, exist_ok=True)
+    paths = []
+    for name in pages:
+        page = svg_dir / name
+        page.write_text(MOTION_SVG, encoding='utf-8')
+        paths.append(page)
+    if audio:
+        (project / 'audio').mkdir(parents=True, exist_ok=True)
+        for name, data in audio.items():
+            (project / 'audio' / name).write_bytes(data)
+    return project, paths
+
+
+class NarrationMappingTests(unittest.TestCase):
+    def _settings(self, tmp: str, pages, audio, options):
+        project, paths = _narration_project(tmp, pages, audio)
+        return project, paths, resolve_narration(project, options, paths)
+
+    def test_two_mp3_pages_get_audio_options_and_audio_advance(self) -> None:
+        options = SimpleNamespace(
+            narration_audio_dir='audio', use_narration_timings=True,
+            narration_start_floor=0.8, narration_padding=0.5,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            project, _, settings = self._settings(
+                tmp, ('p01.svg', 'p02.svg'),
+                {'p01.mp3': _mp3_frames(50), 'p02.mp3': _mp3_frames(100)}, options,
+            )
+            first = slide_narration(settings, 'p01', 400)
+            second = slide_narration(settings, 'p02', 400)
+            audio_dir = (project / 'audio').resolve()
+        self.assertEqual(first.commands, [
+            ('insert.audio', {'path': str(audio_dir / 'p01.mp3'), 'rect': AUDIO_MARKER_RECT}),
+            ('media.options', MEDIA_OPTIONS),
+            ('transition.timing', {
+                'after': round((0.4 + 50 * MP3_FRAME_SECONDS + 0.5) * 1000), 'onClick': False,
+            }),
+        ])
+        self.assertEqual(second.commands[-1], ('transition.timing', {
+            'after': round((0.4 + 100 * MP3_FRAME_SECONDS + 0.5) * 1000), 'onClick': False,
+        }))
+        self.assertEqual(len(settings.warnings), 1)
+        self.assertIn('no start delay', settings.warnings[0])
+
+    def test_numbered_audio_names_match_pages_in_order(self) -> None:
+        options = SimpleNamespace(narration_audio_dir='audio')
+        with tempfile.TemporaryDirectory() as tmp:
+            _, _, settings = self._settings(
+                tmp, ('p01.svg', 'p02.svg'),
+                {'01_cover.mp3': _mp3_frames(40), '02_market.mp3': _mp3_frames(60)}, options,
+            )
+        self.assertEqual(settings.files['p01'].name, '01_cover.mp3')
+        self.assertEqual(settings.files['p02'].name, '02_market.mp3')
+
+    def test_audio_dir_without_timings_only_embeds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _, _, settings = self._settings(
+                tmp, ('p01.svg',), {'p01.wav': _wav_bytes(1.0)},
+                SimpleNamespace(narration_audio_dir='audio'),
+            )
+            slide = slide_narration(settings, 'p01', 400)
+        self.assertFalse(settings.timings)
+        self.assertEqual([name for name, _ in slide.commands], ['insert.audio', 'media.options'])
+
+    def test_wav_duration_comes_from_the_riff_header(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'page.wav'
+            path.write_bytes(_wav_bytes(1.25))
+            self.assertAlmostEqual(audio_duration(path), 1.25, places=3)
+
+    def test_unreadable_audio_has_no_duration(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'page.wav'
+            path.write_bytes(b'not audio at all')
+            self.assertIsNone(audio_duration(path))
+            self.assertIsNone(audio_duration(Path(tmp) / 'missing.mp3'))
+
+    def test_recorded_narration_requires_audio_for_every_page(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            project, pages = _narration_project(tmp, ('p01.svg', 'p02.svg'), {'p01.mp3': _mp3_frames(50)})
+            with self.assertRaises(ValueError) as ctx:
+                resolve_narration(project, SimpleNamespace(recorded_narration='audio'), pages)
+        self.assertIn('p02', str(ctx.exception))
+
+    def test_recorded_narration_turns_timings_on(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            project, pages = _narration_project(tmp, ('p01.svg',), {'p01.wav': _wav_bytes(1.0)})
+            settings = resolve_narration(project, SimpleNamespace(recorded_narration='audio'), pages)
+            slide = slide_narration(settings, 'p01', 400)
+        self.assertTrue(settings.timings)
+        self.assertEqual(slide.commands[-1], ('transition.timing', {'after': 1900, 'onClick': False}))
+
+    def test_corrupt_audio_file_warns_and_is_skipped(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _, _, settings = self._settings(
+                tmp, ('p01.svg',), {'p01.wav': b'not audio'},
+                SimpleNamespace(narration_audio_dir='audio', use_narration_timings=True),
+            )
+            slide = slide_narration(settings, 'p01', 400)
+        self.assertEqual(slide.commands, [])
+        self.assertIn('p01.wav', slide.warnings[0])
+
+    def test_missing_audio_dir_warns_but_keeps_the_export(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            project, pages = _narration_project(tmp, ('p01.svg',))
+            settings = resolve_narration(project, SimpleNamespace(narration_audio_dir='audio'), pages)
+        self.assertEqual(settings.files, {})
+        self.assertIn('does not exist', settings.warnings[0])
+
+    def test_page_without_audio_keeps_its_own_timing_and_warns(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            project, pages = _narration_project(tmp, ('p01.svg', 'p02.svg'), {'p01.mp3': _mp3_frames(50)})
+            settings = resolve_narration(project, SimpleNamespace(
+                narration_audio_dir='audio', use_narration_timings=True), pages)
+            motion = resolve_motion(project, SimpleNamespace(auto_advance=3.0))
+            warnings: list[str] = []
+            with redirect_stderr(io.StringIO()):
+                script = build_script(pages, warnings, motion, settings)
+        self.assertEqual(
+            settings.warnings[0],
+            'Narration audio matched 1/2 slide(s); unmatched slides export without audio',
+        )
+        starts = [i for i, line in enumerate(script.lines) if line.startswith('slide.new=')]
+        slide_two = script.lines[starts[1]:]
+        self.assertTrue(any(line.startswith('insert.audio=') for line in script.lines[:starts[1]]))
+        self.assertFalse(any(line.startswith('insert.audio=') for line in slide_two))
+        self.assertIn('transition.timing={"after":3000}', slide_two)
+        self.assertFalse(any('onClick' in line for line in slide_two))
+
+    def test_audio_commands_follow_the_shapes_and_win_over_auto_advance(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            project, pages = _narration_project(tmp, ('p01.svg',), {'p01.mp3': _mp3_frames(50)})
+            settings = resolve_narration(project, SimpleNamespace(
+                narration_audio_dir='audio', use_narration_timings=True), pages)
+            motion = resolve_motion(project, SimpleNamespace(auto_advance=1.0))
+            script = build_script(pages, None, motion, settings)
+        names = [line.split('=', 1)[0] for line in script.lines]
+        audio_at = names.index('insert.audio')
+        self.assertLess(names.index('shape.insert'), audio_at)
+        self.assertLess(names.index('transition.set'), audio_at)
+        self.assertEqual(names[audio_at:audio_at + 3], ['insert.audio', 'media.options', 'transition.timing'])
+        self.assertTrue(script.lines[-1].startswith('transition.timing={'))
+        self.assertIn('"onClick":false', script.lines[-1])
+
+
+class ExportNarrationTests(unittest.TestCase):
+    @unittest.skipUnless(find_deckcraft_cli(), 'deckcraft-cli not found in PATH')
+    def test_exported_pptx_embeds_narration_and_audio_advance(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            project, _ = _narration_project(
+                tmp, ('01_cover.svg',), {'01_cover.wav': _wav_bytes(1.0)})
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rc = export_deckcraft(project, SimpleNamespace(
+                    output=None, source=None, recorded_narration='audio',
+                ))
+            with zipfile.ZipFile(project / 'exports' / 'demo_DECKCRAFT.pptx') as archive:
+                media = [
+                    name for name in archive.namelist()
+                    if name.startswith('ppt/media/') and name.endswith('.wav')
+                ]
+                slide = archive.read('ppt/slides/slide1.xml').decode('utf-8')
+        self.assertEqual(rc, 0, err.getvalue())
+        self.assertEqual(len(media), 1)
+        self.assertIn('<a:audioFile', slide)
+        self.assertIn('<p:cMediaNode', slide)
+        self.assertIn('<p:cond delay="0"/>', slide)
+        self.assertIn('advTm="1900"', slide)
+        self.assertIn('advClick="0"', slide)
+        self.assertIn('<a:off x="-457200" y="-457200"/>', slide)
+
+    @unittest.skipUnless(find_deckcraft_cli(), 'deckcraft-cli not found in PATH')
+    def test_corrupt_audio_warns_and_the_export_still_succeeds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            project, _ = _narration_project(tmp, ('p01.svg',), {'p01.wav': b'not audio at all'})
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rc = export_deckcraft(project, SimpleNamespace(
+                    output=None, source=None,
+                    narration_audio_dir='audio', use_narration_timings=True,
+                ))
+            with zipfile.ZipFile(project / 'exports' / 'demo_DECKCRAFT.pptx') as archive:
+                slide = archive.read('ppt/slides/slide1.xml').decode('utf-8')
+            warning_file = project / 'validation' / 'demo_DECKCRAFT.warnings.txt'
+            self.assertTrue(warning_file.is_file(), err.getvalue())
+            warn_text = warning_file.read_text(encoding='utf-8')
+        self.assertEqual(rc, 0, err.getvalue())
+        self.assertIn('p01.wav', warn_text)
+        self.assertNotIn('advTm=', slide)
+        self.assertNotIn('<a:audioFile', slide)
+
+    @unittest.skipUnless(find_deckcraft_cli(), 'deckcraft-cli not found in PATH')
+    def test_narration_and_object_animations_share_one_export(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            project, _ = _narration_project(tmp, ('p01.svg',), {'p01.mp3': _mp3_frames(50)})
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rc = export_deckcraft(project, SimpleNamespace(
+                    output=None, source=None, recorded_narration='audio', animation='auto',
+                ))
+            with zipfile.ZipFile(project / 'exports' / 'demo_DECKCRAFT.pptx') as archive:
+                slide = archive.read('ppt/slides/slide1.xml').decode('utf-8')
+            commands = (project / 'validation' / 'demo_DECKCRAFT.commands.txt').read_text(encoding='utf-8')
+        self.assertEqual(rc, 0, err.getvalue())
+        self.assertIn('<a:audioFile', slide)
+        self.assertIn('animation.add', commands)
+        self.assertTrue('<p:animEffect' in slide or '<p:anim' in slide)
+        self.assertIn('advTm="2206"', slide)
 
 
 if __name__ == '__main__':
