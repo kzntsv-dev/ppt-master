@@ -4,8 +4,9 @@ PPT Master - SVG to DeckCraft Command Converter
 
 Converts one authored SVG page (subset of SVG) into DeckCraft `run` commands
 (`id={json}` lines for `deckcraft-cli run --cmd-file`). The mapping table lives
-in docs/deckcraft-backend.md. Primitives only: shapes, text, images, fills and
-gradients, strokes, effects, rotation; charts and tables are a later task.
+in docs/deckcraft-backend.md. Primitives (shapes, text, images, fills, strokes,
+effects, rotation) plus the `data-pptx-replace-with` chart/table groups, which
+become native DeckCraft charts and tables instead of their fallback shapes.
 
 Usage:
     Imported by `svg_to_deckcraft.export_deckcraft`; not a standalone CLI.
@@ -36,6 +37,13 @@ if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
 from svg_to_pptx.drawingml.utils import parse_font_family  # noqa: E402
+# Upstream already owns marker discovery and payload loading; reuse, never re-parse here.
+from svg_to_pptx.native_objects.marker_attributes import (  # noqa: E402
+    NativeMarkerAttributeError,
+    native_replacement_kind,
+)
+from svg_to_pptx.native_objects.marker_common import _load_payload  # noqa: E402
+from semantic_table import expand_semantic_table_payload  # noqa: E402
 from text_measure import measure_text  # noqa: E402
 
 SLIDE_WIDTH = 960.0
@@ -60,14 +68,32 @@ _NON_RENDERED = {
     'defs', 'title', 'desc', 'style', 'metadata', 'linearGradient', 'radialGradient',
     'filter', 'symbol', 'marker', 'clipPath', 'mask',
 }
+# DeckCraft `insert.chart` types verified on deckcraft-cli 0.20.0; an unknown name
+# silently becomes a clustered column, so every other type stays fallback shapes.
+_CHART_TYPES = {
+    ('column', 'clustered'): 'column',
+    ('column', 'stacked'): 'stackedColumn',
+    ('bar', 'clustered'): 'bar',
+    ('bar', 'stacked'): 'stackedBar',
+    ('area', 'standard'): 'area',
+    ('area', 'stacked'): 'stackedArea',
+    ('line', 'standard'): 'line',
+    ('pie', ''): 'pie',
+    ('doughnut', ''): 'doughnut',
+    ('radar', ''): 'radar',
+}
+_DEFAULT_GROUPING = {'column': 'clustered', 'bar': 'clustered', 'line': 'standard', 'area': 'standard'}
+_LEGEND_POSITIONS = {'top': 't', 'bottom': 'b', 'left': 'l', 'right': 'r'}
+_TABLE_ALIGN = {'l': 'left', 'ctr': 'center', 'c': 'center', 'r': 'right'}
 
 
 @dataclass
 class PagePlan:
-    """Slide size in points plus the DeckCraft commands for one SVG page."""
+    """Slide size in points, DeckCraft commands and converter warnings for one SVG page."""
 
     size: tuple[float, float]
     commands: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
 
 
 def _local(tag: str) -> str:
@@ -114,6 +140,27 @@ def _attrs(elem: ET.Element) -> dict[str, str]:
             key, value = decl.split(':', 1)
             out[key.strip()] = value.strip()
     return out
+
+
+def _cell_text(cell: Any) -> str:
+    """Plain cell text of a canonical semantic-table cell (paragraphs joined by newlines)."""
+    if isinstance(cell, str):
+        return cell
+    if not isinstance(cell, dict):
+        return ''
+    paragraphs = cell.get('paragraphs')
+    if isinstance(paragraphs, list):
+        lines = []
+        for paragraph in paragraphs:
+            if isinstance(paragraph, str):
+                lines.append(paragraph)
+            elif isinstance(paragraph, dict):
+                runs = paragraph.get('runs') or []
+                lines.append(paragraph.get('text') or ''.join(
+                    str(run.get('text', '')) for run in runs if isinstance(run, dict)
+                ))
+        return '\n'.join(lines)
+    return str(cell.get('text') or '')
 
 
 def _sample_cubic(points: list[tuple[float, float]], p0, p1, p2, p3, steps: int) -> None:
@@ -280,6 +327,8 @@ class _PageConverter:
             props = {**inherited, **{key: value for key, value in own.items() if key in _INHERITED}}
             child_alpha = alpha * _num(own.get('opacity'), 1.0) if 'opacity' in own else alpha
             if tag in ('g', 'a', 'svg'):
+                if tag == 'g' and self._native_object(child):
+                    continue
                 self._walk(child, props, child_alpha)
                 continue
             handler = getattr(self, f'_el_{tag}', None)
@@ -388,6 +437,219 @@ class _PageConverter:
                 'dir': round(math.degrees(math.atan2(dy, dx)) % 360, 1),
             }}
         return None  # shortcut: only feDropShadow maps to shape.effects
+
+    def _native_object(self, elem: ET.Element) -> bool:
+        """Emit the native chart/table of a replacement marker group; False keeps the fallback."""
+        try:
+            kind = native_replacement_kind(elem)
+        except NativeMarkerAttributeError as exc:
+            self.plan.warnings.append(f'{exc}; kept the fallback shapes')
+            return False
+        if kind not in ('chart', 'table'):
+            return False
+        try:
+            payload = _load_payload(elem, kind)
+        except RuntimeError as exc:
+            self.plan.warnings.append(f'{kind} group: {exc}; kept the fallback shapes')
+            return False
+        bounds = self._native_bounds(elem, payload)
+        if bounds is None:
+            self.plan.warnings.append(
+                f'{kind} group {elem.get("id") or "<unnamed>"}: no x/y/width/height bounds; '
+                'kept the fallback shapes'
+            )
+            return False
+        if kind == 'chart':
+            return self._native_chart(elem, payload, bounds)
+        return self._native_table(elem, payload, bounds)
+
+    def _native_bounds(self, elem, payload) -> tuple[float, float, float, float] | None:
+        keys = ('x', 'y', 'width', 'height')
+        if all(payload.get(key) is not None for key in keys):
+            x, y, width, height = (_num(payload[key]) for key in keys)
+        else:
+            parts = _NUMBER_RE.findall(elem.get('data-pptx-bounds') or '')
+            if len(parts) != 4:
+                return None
+            x, y, width, height = (float(part) for part in parts)
+        return (x, y, width, height) if width > 0 and height > 0 else None
+
+    def _native_chart(self, elem, payload, bounds) -> bool:
+        label = payload.get('name') or elem.get('id') or '<unnamed>'
+        chart_type = str(payload.get('type') or '')
+        grouping = str(payload.get('grouping') or _DEFAULT_GROUPING.get(chart_type, ''))
+        deckcraft_type = _CHART_TYPES.get((chart_type, grouping))
+        categories = payload.get('categories') or []
+        series = payload.get('series') or []
+        if deckcraft_type is None or not categories or not series:
+            self.plan.warnings.append(
+                f'chart {label}: type {chart_type!r} grouping {grouping!r} has no DeckCraft '
+                'insert.chart mapping; kept the fallback shapes'
+            )
+            return False
+        self._add('insert.chart', {
+            'type': deckcraft_type,
+            'rect': self._box(*bounds),
+            'categories': categories,
+            # shortcut: insert.chart already carries the data, so chart.data is not repeated;
+            # emit chart.data when DeckCraft stops accepting series in insert.chart.
+            'series': [
+                {'name': item.get('name', ''), 'values': item.get('values', [])}
+                for item in series if isinstance(item, dict)
+            ],
+        })
+        options = self._chart_options(payload)
+        if options:
+            self._add('chart.options', options)
+        style = payload.get('style') if isinstance(payload.get('style'), dict) else {}
+        for note in payload.get('notes') or []:
+            self._emit_note(note, style)
+        return True
+
+    def _chart_options(self, payload) -> dict[str, Any]:
+        options: dict[str, Any] = {'title': None}
+        title = payload.get('title')
+        if isinstance(title, dict):
+            # A titled object with complete bounds is a companion text box upstream, not c:title.
+            titled_box = all(title.get(key) is not None for key in ('x', 'y', 'width', 'height'))
+            title = title.get('text') if not titled_box else None
+        if isinstance(title, str) and title.strip():
+            options['title'] = title
+        options['legend'] = (
+            _LEGEND_POSITIONS.get(str(payload.get('legend_position') or 'bottom').lower(), 'b')
+            if payload.get('show_legend') else None
+        )
+        if payload.get('data_labels'):
+            options['dataLabels'] = True
+        axes = payload.get('axes')
+        if isinstance(axes, dict):
+            options['gridlines'] = any(
+                axis.get('major_gridlines') for axis in axes.values() if isinstance(axis, dict)
+            )
+        style = payload.get('style') if isinstance(payload.get('style'), dict) else {}
+        text_color = _color(style.get('text_color'))
+        if text_color:
+            options['textColor'] = text_color
+        return options
+
+    def _emit_note(self, note: Any, style: dict[str, Any]) -> None:
+        if not isinstance(note, dict):
+            return
+        text = str(note.get('text') or '').strip()
+        x, y, width, height = (_num(note.get(key)) for key in ('x', 'y', 'width', 'height'))
+        if not text or width <= 0 or height <= 0:
+            return
+        self._add('insert.textBox', {'rect': self._box(x, y, width, height), 'text': text})
+        self._add('format.margins', {'left': 0, 'top': 0, 'right': 0, 'bottom': 0})
+        self._add('format.wrap', {'on': False})
+        size = note.get('font_size') or style.get('font_size')
+        if size:
+            self._add('format.size', {'size': round(_num(size) * self.scale, 2)})
+        faces = parse_font_family(str(style.get('font_family') or ''))
+        if faces['latin']:
+            self._add('format.font', {'family': faces['latin'], 'eastAsia': faces['ea']})
+        color = _color(note.get('color'))
+        if color:
+            self._add('format.color', {'color': color})
+        if note.get('bold'):
+            self._add('format.bold', {'on': True})
+        align = _TABLE_ALIGN.get(str(note.get('align') or ''))
+        if align:
+            self._add('format.align', {'align': align})
+
+    def _native_table(self, elem, payload, bounds) -> bool:
+        label = payload.get('name') or elem.get('id') or '<unnamed>'
+        try:
+            payload = expand_semantic_table_payload(payload)
+        except RuntimeError as exc:
+            self.plan.warnings.append(f'table {label}: {exc}; kept the fallback shapes')
+            return False
+        columns = payload.get('columns') or []
+        rows = payload.get('rows') or []
+        grid = ([list(columns)] if columns else []) + [list(row) for row in rows]
+        if not grid or not all(isinstance(row, list) for row in rows):
+            self.plan.warnings.append(f'table {label}: no grid to convert; kept the fallback shapes')
+            return False
+        cols = max(len(row) for row in grid)
+        header_rows = int(_num(payload.get('header_rows'), 1 if columns else 0))
+        style = payload.get('style') if isinstance(payload.get('style'), dict) else {}
+        x, y, width, height = bounds
+        self._add('insert.table', {'rows': len(grid), 'cols': cols, 'rect': self._box(*bounds)})
+        self._add('table.options', {
+            'headerRow': header_rows >= 1,
+            'bandedRows': bool(style.get('band_row', True)),
+        })
+        border_color = _color(style.get('border_color'))
+        if border_color:
+            self._add('table.borders', {
+                'which': 'all', 'color': border_color,
+                'width': round(_num(style.get('border_width'), 1.0) * self.scale, 2),
+            })
+        for span, expected, extent, command, index_key, value_key in (
+            ('column_widths', cols, width, 'table.columnWidth', 'col', 'width'),
+            ('row_heights', len(grid), height, 'table.rowHeight', 'row', 'height'),
+        ):
+            weights = payload.get(span)
+            if not isinstance(weights, list) or len(weights) != expected:
+                continue
+            total = sum(_num(weight) for weight in weights)
+            if total <= 0:
+                continue
+            for position, weight in enumerate(weights):
+                measure = round(extent * self.scale * _num(weight) / total, 2)
+                self._add(command, {index_key: position, value_key: measure})
+        for row_index, row in enumerate(grid):
+            for col_index in range(cols):
+                cell = row[col_index] if col_index < len(row) else None
+                if not isinstance(cell, dict):
+                    continue
+                row_span = int(_num(cell.get('row_span'), 1))
+                col_span = int(_num(cell.get('col_span'), 1))
+                if row_span > 1 or col_span > 1:
+                    self._add('table.merge', {
+                        'from': [row_index, col_index],
+                        'to': [row_index + row_span - 1, col_index + col_span - 1],
+                    })
+        faces = parse_font_family(str(style.get('font_family') or ''))
+        header_size = style.get('header_font_size') or style.get('font_size')
+        for row_index, row in enumerate(grid):
+            size = header_size if row_index < header_rows else style.get('font_size')
+            for col_index in range(cols):
+                cell = row[col_index] if col_index < len(row) else None
+                self._emit_cell(row_index, col_index, cell, size, faces, style)
+        return True
+
+    def _emit_cell(
+        self, row: int, col: int, cell: Any, size: Any,
+        faces: dict[str, str], style: dict[str, Any],
+    ) -> None:
+        text = _cell_text(cell).strip()
+        if text:
+            self._add('text.set', {'cell': [row, col], 'text': text})
+            cell_size = cell.get('font_size') if isinstance(cell, dict) else None
+            if cell_size or size:
+                self._add('format.size', {'size': round(_num(cell_size or size) * self.scale, 2)})
+            if faces['latin']:
+                self._add('format.font', {'family': faces['latin'], 'eastAsia': faces['ea']})
+            if isinstance(cell, dict) and cell.get('bold') is True:
+                self._add('format.bold', {'on': True})
+            color = _color(cell.get('color')) if isinstance(cell, dict) else None
+            if color:
+                self._add('format.color', {'color': color})
+        if not isinstance(cell, dict):
+            return
+        fill = _color(cell.get('fill'))
+        if fill:
+            self._add('table.cellFill', {'color': fill, 'cells': [[row, col]]})
+        align = _TABLE_ALIGN.get(str(cell.get('align') or ''))
+        anchor = cell.get('valign') or style.get('valign')
+        if align or anchor:
+            payload: dict[str, Any] = {'cells': [[row, col]]}
+            if align:
+                payload['align'] = align
+            if anchor:
+                payload['anchor'] = anchor
+            self._add('table.cellAlign', payload)
 
     def _el_rect(self, elem, own, props, alpha) -> None:
         width, height = _num(own.get('width')), _num(own.get('height'))
@@ -570,6 +832,8 @@ def command_file_text(pages: list[Path]) -> str:
     lines: list[str] = []
     for index, page in enumerate(pages):
         plan = convert_svg(page.read_text(encoding='utf-8'), page.parent)
+        for warning in plan.warnings:
+            print(f'Warning: deckcraft converter, {page.name}: {warning}', file=sys.stderr)
         if index == 0:
             opening: dict[str, Any] = {'blank': True}
             if abs(plan.size[1] - SLIDE_HEIGHT) > 0.01:

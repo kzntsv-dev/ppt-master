@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import zipfile
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
@@ -463,6 +464,130 @@ class ExportDeckcraftTests(unittest.TestCase):
             self.assertTrue((project / 'exports' / 'demo_DECKCRAFT.pptx').is_file(), err.getvalue())
             self.assertFalse((project / 'exports' / 'demo_DECKCRAFT.commands.txt').exists())
             self.assertTrue((project / 'validation' / 'demo_DECKCRAFT.commands.txt').is_file())
+
+
+CHART_SVG = _page(
+    '<g id="c1" data-pptx-replace-with="chart" data-pptx-bounds="96 246 724 336">'
+    '<metadata type="application/json">{'
+    '"x":96,"y":246,"width":724,"height":336,"type":"column","grouping":"clustered",'
+    '"categories":["2021","2022"],"series":[{"name":"A","values":[1,2]},'
+    '{"name":"B","values":[3.5,4]}],"title":"Target","show_legend":true,'
+    '"legend_position":"top","data_labels":true,'
+    '"axes":{"category":{"kind":"text"},"value":{"kind":"value","major_gridlines":true}},'
+    '"style":{"colors":["#9FB6CE","#004EA1"],"text_color":"#1A1A1A"}}'
+    '</metadata>'
+    '<g id="c1-bars"><rect x="157" y="318" width="44" height="222" fill="#9FB6CE"/></g>'
+    '</g>'
+)
+
+TABLE_SVG = _page(
+    '<g id="t1" data-pptx-replace-with="table" data-pptx-bounds="96 242 1112 388">'
+    '<metadata type="application/json">{'
+    '"schema":"ppt-master.semantic-table.v2","x":96,"y":242,"width":1112,"height":388,'
+    '"header_rows":1,"columns":["H1","H2"],"rows":[["a","b"]],'
+    '"style":{"font_family":"Arial","font_size":18,"band_row":false,'
+    '"border_color":"#DDE3E9","border_width":1}}'
+    '</metadata>'
+    '<g id="t1-grid"><rect x="96" y="242" width="1112" height="60" fill="#004EA1"/></g>'
+    '</g>'
+)
+
+TREEMAP_SVG = _page(
+    '<g id="c2" data-pptx-replace-with="chart" data-pptx-bounds="96 250 604 320">'
+    '<metadata type="application/json">{'
+    '"x":96,"y":250,"width":604,"height":320,"type":"treemap",'
+    '"categories":[["a","x"],["a","y"]],"values":[1,2]}'
+    '</metadata>'
+    '<g id="c2-tiles"><rect x="96" y="250" width="200" height="100" fill="#123456"/></g>'
+    '</g>'
+)
+
+
+class NativeObjectTests(unittest.TestCase):
+    def test_chart_group_becomes_insert_chart_with_points_rect(self) -> None:
+        plan = convert_svg(CHART_SVG)
+        charts = [payload for cmd, payload in plan.commands if cmd == 'insert.chart']
+        self.assertEqual(len(charts), 1)
+        self.assertEqual(charts[0], {
+            'type': 'column',
+            'rect': [72.0, 184.5, 543.0, 252.0],
+            'categories': ['2021', '2022'],
+            'series': [{'name': 'A', 'values': [1, 2]}, {'name': 'B', 'values': [3.5, 4]}],
+        })
+        options = [payload for cmd, payload in plan.commands if cmd == 'chart.options']
+        self.assertEqual(len(options), 1)
+        self.assertEqual(options[0]['title'], 'Target')
+        self.assertEqual(options[0]['legend'], 't')
+        self.assertTrue(options[0]['dataLabels'])
+        self.assertTrue(options[0]['gridlines'])
+        self.assertEqual(options[0]['textColor'], '#1A1A1A')
+        self.assertEqual(plan.warnings, [])
+        # The SVG fallback shapes inside the replaced group are not drawn again.
+        self.assertEqual([cmd for cmd, _ in plan.commands if cmd.startswith('shape.')], [])
+
+    def test_table_group_becomes_insert_table_and_cells(self) -> None:
+        plan = convert_svg(TABLE_SVG)
+        tables = [payload for cmd, payload in plan.commands if cmd == 'insert.table']
+        self.assertEqual(tables, [{'rows': 2, 'cols': 2, 'rect': [72.0, 181.5, 834.0, 291.0]}])
+        cells = [payload for cmd, payload in plan.commands if cmd == 'text.set']
+        self.assertEqual(cells, [
+            {'cell': [0, 0], 'text': 'H1'}, {'cell': [0, 1], 'text': 'H2'},
+            {'cell': [1, 0], 'text': 'a'}, {'cell': [1, 1], 'text': 'b'},
+        ])
+        self.assertIn(('table.options', {'headerRow': True, 'bandedRows': False}), plan.commands)
+        self.assertIn(('table.borders', {'which': 'all', 'color': '#DDE3E9', 'width': 0.75}), plan.commands)
+        self.assertIn(('format.size', {'size': 13.5}), plan.commands)
+        self.assertEqual(plan.warnings, [])
+        self.assertEqual([cmd for cmd, _ in plan.commands if cmd.startswith('shape.')], [])
+
+    def test_merged_cells_emit_table_merge(self) -> None:
+        svg = _page(
+            '<g id="t2" data-pptx-replace-with="table">'
+            '<metadata type="application/json">{'
+            '"schema":"ppt-master.semantic-table.v2","x":96,"y":96,"width":400,"height":200,'
+            '"columns":[{"text":"Head","col_span":2},{}],'
+            '"rows":[["a",{"text":"span","row_span":2}],["b",{}]]'
+            '}</metadata></g>'
+        )
+        plan = convert_svg(svg)
+        merges = [payload for cmd, payload in plan.commands if cmd == 'table.merge']
+        self.assertIn({'from': [0, 0], 'to': [0, 1]}, merges)
+        self.assertIn({'from': [1, 1], 'to': [2, 1]}, merges)
+
+    def test_unsupported_chart_type_keeps_fallback_shapes_and_warns(self) -> None:
+        plan = convert_svg(TREEMAP_SVG)
+        self.assertEqual([cmd for cmd, _ in plan.commands if cmd == 'insert.chart'], [])
+        self.assertIn(('shape.insert', {'preset': 'rect', 'rect': [72.0, 187.5, 150.0, 75.0]}), plan.commands)
+        self.assertEqual(len(plan.warnings), 1)
+        self.assertIn('treemap', plan.warnings[0])
+        self.assertIn('fallback', plan.warnings[0])
+
+    @unittest.skipUnless(find_deckcraft_cli(), 'deckcraft-cli not found in PATH')
+    def test_fixture_chart_page_exports_native_chart_xml(self) -> None:
+        fixture = SCRIPTS_DIR / 'tests' / 'fixtures' / 'native_projection' / '06_1145_completion.svg'
+        svg_text = fixture.read_text(encoding='utf-8')
+        metadata = json.loads(svg_text.split('<metadata type="application/json">', 1)[1].split('</metadata>', 1)[0])
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp) / 'native'
+            svg_dir = project / 'svg_output'
+            svg_dir.mkdir(parents=True)
+            (svg_dir / '01_chart.svg').write_text(svg_text, encoding='utf-8')
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rc = export_deckcraft(project, SimpleNamespace(output=None, source=None))
+            self.assertEqual(rc, 0, err.getvalue())
+            pptx = project / 'exports' / 'native_DECKCRAFT.pptx'
+            with zipfile.ZipFile(pptx) as archive:
+                slide = archive.read('ppt/slides/slide1.xml').decode('utf-8')
+                chart = archive.read('ppt/charts/chart1.xml').decode('utf-8')
+        self.assertIn('<p:graphicFrame>', slide)
+        self.assertIn('c:chart', slide)
+        self.assertIn('<c:barChart>', chart)
+        for series in metadata['series']:
+            for value in series['values']:
+                self.assertIn(f'<c:v>{value}</c:v>', chart)
+        for category in metadata['categories']:
+            self.assertIn(f'<c:v>{category}</c:v>', chart)
 
 
 if __name__ == '__main__':
