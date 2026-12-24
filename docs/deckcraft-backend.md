@@ -66,7 +66,7 @@ MVP from task:5932). `done` = emitted today; `gap` = not emitted, see the gap li
 | animations (entrance/emphasis/path/exit) | `animation.add {effect, class, option, start, duration, delay, ids}` | done for the upstream presets with a DeckCraft counterpart and for every `path_*` preset (upstream OOXML path string via `effect:"customPath", class:"path"`); sources: `-a/--animation` (`auto`, `mixed`, `random`, one effect, `none`), `--animation-duration`, `--animation-trigger`, `--animation-stagger`, `animations.json` `defaults.animation` / `slides.<stem>.animation` (`effect`, `effect_options.direction`, `duration`, `stagger`, `trigger`) and `slides.<stem>.groups.<group id>` (legacy single-effect object or the `effects[]` envelope, each row with `effect`, `effect_options.direction`, `duration`, `delay`, `order`, `trigger`); a group is explicit, like upstream, when any of its rows names a non-`none` effect (`animation_group_effect_entries`), so `groups.<id>.effects: [{effect: …}]` animates even under the CLI-default `-a none`; targets are the top-level `<g id>` groups upstream animates (chrome skipped unless named in the sidecar, top-level primitives fallback ≤ 8); order, Start mode, default stagger delay and per-group overrides reuse upstream `ordered_animation_effects` / `pick_animation_effect`; `option` reproduces the upstream preset default (`split`→`vertIn`, `strips`→`ld`, `wipe`→`t`) and the upstream direction (`fly`/`wipe`/`split`/`strips`, incl. legacy aliases such as `-a fly_left` → `fly` `l`), verified against the exported `animEffect filter`; unmapped presets, `trigger_shape`, other `effect_options` (amount, size, color, `relative`, …), Morph pairs and timing modifiers: **gap** — warning, that row is left out (or plays with the DeckCraft default option) |
 | slide transitions | `transition.set {kind, duration, option}`, `transition.timing {after}`, `show.setup {type: "kiosk", loop: true}` | done: `-t/--transition` and `--transition-duration`, then `animations.json` `defaults.transition` / `slides.<stem>.transition` (`effect`, `duration`, `auto_advance`); the 48 canonical upstream keys map onto the DeckCraft gallery (`random_bars`→`randomBar`, `page_curl`→`pageCurlDouble`, `ferris_wheel`→`ferris`, `fly_through`→`flythrough`, `checkerboard`→`checker`, …) and `option` is sent wherever DeckCraft's default preset differs from upstream (`page_curl`→`pageCurlDouble` `singleR`, `push` `r`, `split` `horzOut`, `reveal` `smoothlyRight`, `cover`/`uncover`/`vortex`/`switch`/`flip`/`gallery`/`cube`/`rotate`/`orbit`/`ferris`/`conveyor`/`pan` `r`, `fall_over`/`drape`/`peel_off`/`wind`/`airplane`/`origami` `r`, `shred` `stripsOut`, `window` `horz`); `--kiosk` emits `show.setup {type: "kiosk", loop: true}` once after `file.new` (`ppt/presProps.xml`: `<p:showPr loop="1"><p:kiosk/>`); `--no-animations` suppresses transition and object motion but still reads the sidecar for `auto_advance` (upstream `advance_only_config`) and, like upstream, refuses to combine with `-t`, `--transition-duration`, `-a`, `--animation-duration`, `--animation-trigger` or `--animation-stagger`; `-t none` emits no `transition.set`, only `transition.timing` when auto-advance is set; an unknown kind warns and falls back to fade; transition `effect_options`, option-carrying aliases and sounds: **gap** (see below) |
 | speaker notes | `slide.notes` | later task |
-| narration audio | `insert.audio` + `media.options` (autoplay, acrossSlides, trim, fade) + `transition.timing {after}` | later task |
+| narration audio | `insert.audio {path, rect}` + `media.options {autoplay, acrossSlides, hide}` + `transition.timing {after, onClick}` | done (task:5935): `--recorded-narration DIR` (one audio file per page, page timings on) or `--narration-audio-dir DIR` (partial coverage allowed, timings only with `--use-narration-timings`), a relative DIR resolved from the project root — same flag contract as `--backend pptx`, so `<project>/audio/` is **not** read without a flag; audio is matched to the pages by upstream `find_narration_files` (exact stem, then normalized title, then the leading page number, so `audio/01_cover.mp3` works); durations are read natively from the container header (WAV RIFF `fmt `/`data`, MP3 MPEG frame walk, M4A `moov/mvhd`), no ffprobe; per page: `insert.audio {path, rect: [-36,-36,36,36]}` (the 36 pt off-canvas marker upstream uses — `hide: true` is stored by DeckCraft 0.20.0 but writes nothing into the exported slide, so the off-canvas rect is what keeps the icon out of sight), `media.options {autoplay: true, acrossSlides: false, hide: true}`, then, with timings on, `transition.timing {after, onClick: false}` where `after` = upstream recorded narration's `max(0, narration_start_floor - transition duration) + audio length + narration padding` (defaults 0.8 s / 0.5 s; `--narration-padding`, not `--narration-page-tail`) and `onClick: false` writes `advClick="0"` like upstream; the narration timing is emitted after the slide's `transition.set` and after the sidecar/`--auto-advance` timing, so it wins for narrated pages; a page without audio keeps its own timing; an unreadable/corrupt audio file is skipped with a warning (DeckCraft exits 1 on `insert.audio` of a file it cannot probe) and the page keeps no narration timing; **gap**: DeckCraft autoplay always writes `<p:cond delay="0"/>`, so narration starts at the transition, not after the start floor (no delay option in `media.options`; `trimStart` trims media and cannot shift start) — the floor is kept in the page auto-advance so the total page time still matches upstream, and every narrated export warns about it |
 | template / master | `design.browseTheme` (.pptx/.potx/.thmx), `design.theme`, `design.colors` | later task |
 | slide number / date | `insert.slideNumber`, `insert.dateTime` | later task |
 
@@ -101,6 +101,23 @@ MVP from task:5932). `done` = emitted today; `gap` = not emitted, see the gap li
   sidecar or flag warns and falls back (default transition, sidecar ignored) instead of
   failing the export; an explicit `--animation-config` that does not exist also only
   warns here (upstream exits 1).
+- Narration (`svg_to_deckcraft/narration.py`): `resolve_narration(project_path, options,
+  pages)` reads `--recorded-narration DIR`, `--narration-audio-dir DIR`,
+  `--use-narration-timings`, `--narration-start-floor` and `--narration-padding`, matches
+  the audio to the pages with upstream `find_narration_files`, and
+  `slide_narration(settings, page_stem, transition_ms)` returns that page's
+  `insert.audio` / `media.options` / `transition.timing` rows; `build_script` appends
+  them after the page's shapes and `transition.set`, and their `transition.timing`
+  (with `onClick: false`) is the last timing of the page, so it overrides a sidecar
+  `auto_advance` or `--auto-advance`. `--recorded-narration` fails the export (exit 1)
+  when the directory is missing, when an audio file matches two pages or when a page has
+  no audio (upstream wording); `--narration-audio-dir` allows partial coverage and warns
+  about the unmatched pages, and a missing directory warns instead of failing. Durations
+  are read from the file itself (WAV RIFF header, MP3 frame walk, M4A `moov/mvhd`) so no
+  ffprobe is required; an unreadable or unsupported file is skipped with a warning and
+  the export still succeeds — DeckCraft 0.20.0 exits 1 on `insert.audio` of a file it
+  cannot probe, so the converter never sends one it could not read. The export file name
+  is unchanged (no upstream `_narrated` suffix or timestamp).
 - Object animations target DeckCraft shape ids, which only exist once the commands run.
   When a slide has animation rows the export first writes the command file without them,
   runs a `deckcraft-cli run --print` probe, maps the probe answers back to the SVG groups
@@ -212,6 +229,40 @@ MVP from task:5932). `done` = emitted today; `gap` = not emitted, see the gap li
   against the exported `animEffect filter`; DeckCraft's `presetSubtype` for `wipe`/
   `split` directions can be mirrored relative to PowerPoint, so the Effect Options menu
   may show the opposite direction while playback matches.
+- **Narration start floor**: DeckCraft 0.20.0 writes every autoplay medium as
+  `<p:audio>…<p:cond delay="0"/>`, and `media.options` has no start delay (`trimStart`
+  cuts the media, it does not shift its start), so the upstream
+  `max(0, narration_start_floor - transition duration)` silence is not in the exported
+  audio: narration begins with the slide transition. The converter keeps the floor in
+  the page auto-advance (`after` = lead-in + audio length + padding) so a narrated
+  page's total time and `advTm` still match upstream and the `total.srt` math stays
+  valid, and warns once per narrated export. Until DeckCraft can delay autoplay, the
+  alternatives are padding the audio with leading silence or accepting the overlap.
+- **Narration media options DeckCraft drops**: `media.options hide: true` is stored in
+  the `.deckcraft` document (`media.info` reports it) but the exported slide carries no
+  `hidden` flag and the icon stays on-canvas at the `rect` given to `insert.audio`; the
+  converter therefore passes the upstream off-canvas marker rect `[-36, -36, 36, 36]`
+  (`-457200`/`457200` EMU, the same as upstream `AUDIO_MARKER_*`). `insert.audio name`
+  is ignored on export too (the picture keeps DeckCraft's `Audio N`), so the upstream
+  `PPT Master narration: <file>` marker name and `narration_shapes` round-trip
+  detection do not exist here. DeckCraft also has no per-page narration subtitle
+  (`.srt`) embedding — upstream keeps subtitles external as well.
+- **Narration duration**: upstream measures with `ffprobe`; the converter reads the
+  container header, so an MP3 reads a couple of frames (tens of ms) longer than
+  `ffprobe` when the encoder wrote a leading Xing/Info frame. The page timing absorbs
+  that (0.5 s padding) and the WAV/M4A paths agree with `ffprobe` in the probes run here
+  (`a.wav` 1.0 s, `a.m4a` 1.0 s, `a.mp3` 1.08 s vs 1.0 s). A page whose audio duration
+  cannot be read gets no narration and no timing (see above).
+- **Narration without a flag**: like `--backend pptx`, `<project>/audio/` is only read
+  when `--recorded-narration` or `--narration-audio-dir` names it; there is no implicit
+  pickup of an existing `audio/` directory.
+- **`show.setup useTimings` / `showNarration`**: DeckCraft's default export already
+  writes `<p:showPr showNarration="1">` in `ppt/presProps.xml`, and
+  `show.setup {useTimings: true}` changed nothing in the exported `presProps.xml` in the
+  probes run here, so the narration path sends no `show.setup`; PowerPoint treats a
+  missing `useTimings` as true. `--recorded-narration` also does not set the upstream
+  `_narrated` file-name suffix or the on-click-animation rejection for narrated decks
+  (DeckCraft object animations are click-free by default).
 - **`--kiosk`**: emitted as `show.setup {type: "kiosk", loop: true}` right after
   `file.new`, which DeckCraft writes into `ppt/presProps.xml` as
   `<p:showPr loop="1"><p:kiosk/>`. Upstream's `[KIOSK][WARNING]` for a slide with neither
