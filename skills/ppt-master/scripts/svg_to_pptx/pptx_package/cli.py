@@ -2257,6 +2257,11 @@ Recorded narration:
                         help='Require SVG canvases to match this registered format')
     parser.add_argument('-q', '--quiet', action='store_true', help='Quiet mode')
     parser.add_argument(
+        '--backend', choices=('pptx', 'deckcraft'), default='pptx',
+        help='Export backend: native DrawingML PPTX (default) or DeckCraft '
+             '(SVG -> DeckCraft commands -> .deckcraft -> .pptx).',
+    )
+    parser.add_argument(
         '--quick-generate',
         action='store_true',
         help=(
@@ -2399,6 +2404,16 @@ Recorded narration:
     raw_argv = list(argv) if argv is not None else sys.argv[1:]
     legacy_native_objects = '--native-objects' in raw_argv
     args = parser.parse_args(raw_argv)
+    if args.backend == 'deckcraft':
+        # TODO(task:5932): dispatch after the SVG pages are resolved, so the
+        # DeckCraft backend reuses the upstream validation steps.
+        from svg_to_deckcraft import DeckcraftBackendError, export_deckcraft
+
+        try:
+            return export_deckcraft(Path(args.project_path), args)
+        except DeckcraftBackendError as exc:
+            print(f'Error: {exc}', file=sys.stderr)
+            return 1
     if args.draft and args.publish_draft:
         print("Error: --draft and --publish-draft are mutually exclusive.", file=sys.stderr)
         return 1
