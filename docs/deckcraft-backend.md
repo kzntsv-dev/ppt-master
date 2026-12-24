@@ -140,6 +140,13 @@ MVP from task:5932). `done` = emitted today; `gap` = not emitted, see the gap li
   (`_chart_companion_matches`); the converter does not, so such a companion sits in the
   default slot instead of on its authored baseline. A companion with a partial box
   (some of `x`/`y`/`width`/`height`) warns and takes the default slot.
+- **Companion font size**: only `font_size` / `style.font_size` is read; the
+  role-specific keys upstream understands (`title_font_size`, `note_font_size`,
+  `caption_font_size`, `subtitle_font_size`) and upstream defaults (title 16 pt,
+  note/caption 12 pt) are not applied — unboxed companions keep the DeckCraft default.
+- **Table `header_rows`** is validated with upstream `_table_header_rows`; a negative or
+  out-of-grid value warns and keeps the fallback shapes instead of letting
+  `table.selectCells` fail the whole export.
 - **Table style fields not mapped**: `header_fill`/`header_text`, `body_fill`/`body_text`/
   `band_fill`, `padding`, per-side `borders`, `lang`, `table_style_id`. `valign` is
   mapped: a cell's own `valign`, else the table-level `style.valign`, becomes the

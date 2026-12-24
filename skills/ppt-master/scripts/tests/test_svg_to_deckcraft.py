@@ -652,6 +652,29 @@ class NativeObjectTests(unittest.TestCase):
         self.assertEqual(len(plan.warnings), 1)
         self.assertIn('overlaps', plan.warnings[0])
 
+    def test_negative_header_rows_keeps_fallback_and_warns(self) -> None:
+        plan = convert_svg(_table_svg({
+            'schema': 'ppt-master.semantic-table.v2', 'x': 96, 'y': 96, 'width': 400, 'height': 200,
+            'header_rows': -1,
+            'columns': ['H1', 'H2'], 'rows': [['a', 'b']],
+        }))
+        self.assertEqual([cmd for cmd, _ in plan.commands if cmd == 'insert.table'], [])
+        self.assertEqual([cmd for cmd, _ in plan.commands if cmd.startswith('table.')], [])
+        self.assertIn('shape.insert', [cmd for cmd, _ in plan.commands])
+        self.assertEqual(len(plan.warnings), 1)
+        self.assertIn('header_rows', plan.warnings[0])
+
+    def test_header_rows_beyond_the_grid_keeps_fallback_and_warns(self) -> None:
+        plan = convert_svg(_table_svg({
+            'schema': 'ppt-master.semantic-table.v2', 'x': 96, 'y': 96, 'width': 400, 'height': 200,
+            'header_rows': 5,
+            'columns': ['H1', 'H2'], 'rows': [['a', 'b']],
+        }))
+        self.assertEqual([cmd for cmd, _ in plan.commands if cmd == 'insert.table'], [])
+        self.assertIn('shape.insert', [cmd for cmd, _ in plan.commands])
+        self.assertEqual(len(plan.warnings), 1)
+        self.assertIn('header_rows', plan.warnings[0])
+
     def test_conflicting_metadata_kind_keeps_fallback_and_warns(self) -> None:
         plan = convert_svg(_page(
             '<g id="t1" data-pptx-replace-with="table">'

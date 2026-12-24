@@ -54,6 +54,7 @@ from svg_to_pptx.native_objects.marker_attributes import (  # noqa: E402
 )
 from svg_to_pptx.native_objects.marker_common import _inferred_bounds, _load_payload  # noqa: E402
 from semantic_table import expand_semantic_table_payload  # noqa: E402
+from svg_to_pptx.native_objects.table import _table_header_rows  # noqa: E402
 from text_measure import measure_text  # noqa: E402
 
 SLIDE_WIDTH = 960.0
@@ -531,7 +532,7 @@ class _PageConverter:
             # emit chart.data when DeckCraft stops accepting series in insert.chart.
             'series': series,
         })
-        options = self._chart_options(payload)
+        options = self._chart_options(payload, label)
         if options:
             self._add('chart.options', options)
         self._emit_companions(payload, bounds, label)
@@ -564,12 +565,12 @@ class _PageConverter:
             series.append({'name': item.get('name', ''), 'values': normalized})
         return series
 
-    def _chart_options(self, payload) -> dict[str, Any]:
+    def _chart_options(self, payload, label: str = '') -> dict[str, Any]:
         options: dict[str, Any] = {'title': None}
         title = payload.get('title')
         if isinstance(title, dict):
             # A titled object with an explicit box is a companion text box upstream, not c:title.
-            title = None if self._chart_title_bounded(payload) else title.get('text')
+            title = None if self._chart_title_bounded(payload, label) else title.get('text')
         if isinstance(title, str) and title.strip():
             options['title'] = title
         options['legend'] = (
@@ -589,11 +590,12 @@ class _PageConverter:
             options['textColor'] = text_color
         return options
 
-    def _chart_title_bounded(self, payload: dict[str, Any]) -> bool:
+    def _chart_title_bounded(self, payload: dict[str, Any], label: str = '') -> bool:
         try:
             return _chart_title_is_bounded(payload)
-        except RuntimeError:
-            return False  # a partial title box stays the chart title and is warned below
+        except RuntimeError as exc:
+            self.plan.warnings.append(f'chart {label}: {exc}; title stays the chart title')
+            return False
 
     def _emit_companions(self, payload: dict[str, Any], bounds, label: str) -> None:
         """Emit bounded title, subtitle, caption, source and notes as text boxes.
@@ -604,7 +606,7 @@ class _PageConverter:
         upstream `_chart_companion_matches`; upgrade when pages drop the note box.
         """
         entries = _chart_companion_entries(
-            payload, include_title=self._chart_title_bounded(payload), include_subtitle=True,
+            payload, include_title=self._chart_title_bounded(payload, label), include_subtitle=True,
         )
         style = payload.get('style') if isinstance(payload.get('style'), dict) else {}
         chart_x, chart_y, chart_width, chart_height = bounds
@@ -682,7 +684,11 @@ class _PageConverter:
             self.plan.warnings.append(f'table {label}: no grid to convert; kept the fallback shapes')
             return False
         cols = max(len(row) for row in grid)
-        header_rows = int(_num(payload.get('header_rows'), 1 if columns else 0))
+        try:
+            header_rows = _table_header_rows(payload, len(grid))
+        except RuntimeError as exc:
+            self.plan.warnings.append(f'table {label}: {exc}; kept the fallback shapes')
+            return False
         merges = self._table_merges(label, grid, cols)
         if merges is None:
             return False
