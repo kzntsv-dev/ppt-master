@@ -208,7 +208,10 @@ MVP from task:5932). `done` = emitted today; `gap` = not emitted, see the gap li
   `p14:prism dir="l" isInverted="1"`, upstream `<p:zoom/>`). Mapped default directions
   were verified by exporting each kind and comparing the `<p:transition>` child with
   upstream `pptx_transitions` specs; DeckCraft's option letters follow its own naming
-  (`wipe` `r` yields `filter="wipe(left)"`).
+  (`wipe` `r` yields `filter="wipe(left)"`). Object-animation directions are verified
+  against the exported `animEffect filter`; DeckCraft's `presetSubtype` for `wipe`/
+  `split` directions can be mirrored relative to PowerPoint, so the Effect Options menu
+  may show the opposite direction while playback matches.
 - **`--kiosk`**: emitted as `show.setup {type: "kiosk", loop: true}` right after
   `file.new`, which DeckCraft writes into `ppt/presProps.xml` as
   `<p:showPr loop="1"><p:kiosk/>`. Upstream's `[KIOSK][WARNING]` for a slide with neither
@@ -221,10 +224,11 @@ MVP from task:5932). `done` = emitted today; `gap` = not emitted, see the gap li
   `auto_reverse`, `rewind`, `accelerate`, `decelerate`, `bounce_end`, `restart`,
   `after_effect`, per-row `sound`) warn; the row still plays with the DeckCraft default
   option, a `trigger_shape` row is skipped. `effect_options.direction` maps only where
-  DeckCraft offers a matching option (`fly`, `wipe`, `split`, `strips` and their exit
-  twins); a direction on `peek` warns and keeps the DeckCraft preset, which slides
-  (`slide(fromBottom)`, same motion direction) where upstream wipes (`wipe(up)` /
-  `wipe(down)`). Emphasis colour changes also use another `presetSubtype` in DeckCraft.
+  DeckCraft offers a matching option (`fly`, `wipe`, `split`, `strips`, `peek` and their
+  exit twins); `peek`/`peekOut` use DeckCraft's slide option with the same subtype
+  numbering as `fly` (`t`/`r`/`b`/`l`), though DeckCraft slides where upstream wipes
+  (`wipe(up)` / `wipe(down)`). Emphasis colour changes also use another `presetSubtype`
+  in DeckCraft.
   Upstream
   presets without a DeckCraft counterpart (`entrance_crawl`, `entrance_plus`,
   `entrance_stretch`, `entrance_wedge`, `entrance_ascend` and the 3D / credits / pinwheel

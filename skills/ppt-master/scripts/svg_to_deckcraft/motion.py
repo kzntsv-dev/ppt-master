@@ -111,9 +111,11 @@ _TRANSITIONS = {
 
 # DeckCraft `transition.set.option` needed so the exported `<p:transition>` matches
 # the upstream default preset (verified on deckcraft-cli 0.20.0 by exporting each
-# kind and comparing the resulting XML with upstream `pptx_transitions` specs:
-# push `r`, cover/uncover/vortex/cube/orbit `l`, pan `u`, wind/airplane/origami
-# extra `invX="1"`, ...). Kinds not listed already default to the upstream preset.
+# kind and comparing the resulting XML with upstream `pptx_transitions` specs).
+# The values below normalise DeckCraft's own defaults: DeckCraft defaults to `l` for
+# cover/uncover/vortex/cube/orbit, `u` for pan, `invX="1"` for wind/airplane/origami;
+# the option `r` (or the derived option) removes those differences. Kinds not listed
+# already default to the upstream preset.
 _TRANSITION_OPTIONS = {
     'push': 'r',
     'split': 'horzOut',
@@ -138,6 +140,7 @@ _TRANSITION_OPTIONS = {
     'conveyor': 'r',
     'rotate': 'r',
     'orbit': 'r',
+    'window': 'horz',
 }
 
 # Upstream canonical object-animation key -> (DeckCraft effect id, class).
@@ -235,6 +238,9 @@ _DIRECTION_OPTIONS = {
     },
     'strips': {'up_left': 'lu', 'up_right': 'ru', 'down_right': 'rd', 'down_left': 'ld'},
     'stripsOut': {'up_left': 'lu', 'up_right': 'ru', 'down_right': 'rd', 'down_left': 'ld'},
+    # DeckCraft peek slides with the same subtype numbering as fly's directions.
+    'peek': {'up': 't', 'right': 'r', 'down': 'b', 'left': 'l'},
+    'peekOut': {'up': 't', 'right': 'r', 'down': 'b', 'left': 'l'},
 }
 # DeckCraft's own default option differs from the upstream preset default for these.
 _DEFAULT_OPTIONS = {
@@ -358,9 +364,10 @@ def _effect_option(
     handled = {'direction'} if option is not None else set()
     unmapped = sorted(set(options) - handled)
     if unmapped:
+        fallback = 'the mapped direction option' if option is not None else 'the DeckCraft default option'
         warnings.append(
             f'animation effect_options {", ".join(unmapped)} for group {group_id!r} '
-            'are not mapped; the DeckCraft default option is used',
+            f'are not mapped; {fallback} is used',
         )
     return option or _DEFAULT_OPTIONS.get(deckcraft_effect)
 

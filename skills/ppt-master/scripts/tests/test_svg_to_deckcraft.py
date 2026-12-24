@@ -1038,6 +1038,7 @@ class TransitionMappingTests(unittest.TestCase):
             ('pan', 'pan', 'r'),
             ('ferris_wheel', 'ferris', 'r'),
             ('orbit', 'orbit', 'r'),
+            ('window', 'window', 'horz'),
         )
         for upstream, kind, option in cases:
             with self.subTest(transition=upstream):
@@ -1154,6 +1155,21 @@ class AnimationMappingTests(unittest.TestCase):
             [('fly', 'l'), ('fly', 'l')],
         )
         self.assertEqual(settings.warnings + slide.warnings, [])
+
+    def test_peek_direction_maps_to_the_deckcraft_option(self) -> None:
+        config = {
+            'version': 1,
+            'slides': {'p01': {'groups': {
+                'title': {'effect': 'entrance_peek', 'effect_options': {'direction': 'up'}},
+                'chart': {'effect': 'exit_peek', 'effect_options': {'direction': 'right'}},
+            }}},
+        }
+        slide, _ = self._slide(SimpleNamespace(), config)
+        self.assertEqual(
+            [(row.payload['effect'], row.payload.get('option')) for row in slide.animations],
+            [('peek', 't'), ('peekOut', 'r')],
+        )
+        self.assertEqual(slide.warnings, [])
 
     def test_group_direction_option_maps_and_unmapped_options_warn(self) -> None:
         config = {
