@@ -108,7 +108,9 @@ MVP from task:5932). `done` = emitted today; `gap` = not emitted, see the gap li
   on the same baseline merge into one text box (style of the first one).
 - **CJK typeface**: `format.font` carries `family` (latin) plus `eastAsia`, both derived
   by `parse_font_family` from the SVG `font-family` stack; text is measured on the
-  latin face.
+  latin face. The converter has no deck language context, so `parse_font_family` is
+  called without `language`: a Japanese deck whose stack names no CJK face gets the
+  Chinese default `Microsoft YaHei` instead of the Japanese EA default.
 
 ## Verification gate
 
