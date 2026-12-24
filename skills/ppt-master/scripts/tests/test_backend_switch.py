@@ -23,12 +23,14 @@ class BackendSwitchTests(unittest.TestCase):
                 main(['/nonexistent/project', '--backend', 'bogus'])
         self.assertEqual(ctx.exception.code, 2)
 
-    def test_deckcraft_backend_reports_not_implemented(self) -> None:
+    def test_deckcraft_backend_dispatches_to_exporter(self) -> None:
         out, err = io.StringIO(), io.StringIO()
         with redirect_stdout(out), redirect_stderr(err):
             rc = main(['/nonexistent/project', '--backend', 'deckcraft'])
         self.assertEqual(rc, 1)
         self.assertIn('DeckCraft', err.getvalue())
+        # The exporter owns the failure, not the upstream project validation.
+        self.assertIn('no SVG pages', err.getvalue())
 
     def test_explicit_pptx_backend_keeps_pptx_path(self) -> None:
         out, err = io.StringIO(), io.StringIO()

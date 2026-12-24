@@ -31,7 +31,7 @@ _SCRIPTS_DIR = Path(__file__).resolve().parents[1]
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
-from slide_roster import discover_slide_svgs  # noqa: E402
+from svg_to_pptx.pptx_package.discovery import find_svg_files  # noqa: E402
 from svg_to_deckcraft.converter import command_file_text  # noqa: E402
 
 
@@ -54,23 +54,24 @@ def find_deckcraft_cli() -> str | None:
 
 
 def _svg_pages(project_path: Path, source: str | None) -> list[Path]:
-    directories = [Path(source)] if source else [project_path / 'svg_output', project_path / 'svg_final']
-    for directory in directories:
-        if directory.is_dir():
-            pages = discover_slide_svgs(directory)
-            if pages:
-                return pages
-    return []
+    """Resolve the SVG page roster with the CLI's `-s/--source` contract.
+
+    `source` is project-relative (`output` -> `svg_output`, `final` -> `svg_final`);
+    the default is `output` with no fallback to `svg_final` — pass `final` for those.
+    """
+    pages, _ = find_svg_files(project_path, source or 'output', allow_fallback=False)
+    return pages
 
 
 def export_deckcraft(project_path: Path, options: Any) -> int:
     """Export a project through DeckCraft; returns a process exit code."""
     project_path = Path(project_path)
-    pages = _svg_pages(project_path, getattr(options, 'source', None))
+    source = getattr(options, 'source', None) or 'output'
+    pages = _svg_pages(project_path, source)
     if not pages:
         print(
-            f'Error: DeckCraft backend: no SVG pages found in {project_path}/svg_output '
-            '(or svg_final); generate the SVG pages first.',
+            f'Error: DeckCraft backend: no SVG pages found in {project_path}/{source} '
+            '(pass -s/--source to pick another source directory); generate the SVG pages first.',
             file=sys.stderr,
         )
         return 1
@@ -91,7 +92,9 @@ def export_deckcraft(project_path: Path, options: Any) -> int:
         pptx_path = project_path / 'exports' / f'{project_path.name}_DECKCRAFT.pptx'
     deckcraft_path = pptx_path.with_suffix('.deckcraft')
     pptx_path.parent.mkdir(parents=True, exist_ok=True)
-    command_file = pptx_path.with_suffix('.commands.txt')
+    # Diagnostics stay in the project's validation/ tree, not next to the deliverable.
+    command_file = project_path / 'validation' / f'{pptx_path.stem}.commands.txt'
+    command_file.parent.mkdir(parents=True, exist_ok=True)
     try:
         command_file.write_text(command_file_text(pages), encoding='utf-8')
     except (OSError, ValueError) as exc:

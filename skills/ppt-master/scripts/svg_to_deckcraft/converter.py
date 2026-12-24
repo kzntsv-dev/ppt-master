@@ -16,7 +16,7 @@ Examples:
     text = command_file_text([Path("projects/demo/svg_output/p01.svg")])
 
 Dependencies:
-    None (only uses standard library)
+    Standard library plus the shared `text_measure.measure_text` width estimator.
 """
 
 from __future__ import annotations
@@ -25,13 +25,23 @@ import base64
 import json
 import math
 import re
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from xml.etree import ElementTree as ET
 
+_SCRIPTS_DIR = Path(__file__).resolve().parents[1]
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+
+from text_measure import measure_text  # noqa: E402
+
 SLIDE_WIDTH = 960.0
 SLIDE_HEIGHT = 540.0
+# Line-box top sits this many em above the SVG baseline (Arial ascent 0.905 em).
+_TEXT_ASCENT_EM = 0.9
+_TEXT_LINE_EM = 1.2
 _XLINK_HREF = '{http://www.w3.org/1999/xlink}href'
 _INHERITED = (
     'fill', 'fill-opacity', 'stroke', 'stroke-width', 'stroke-dasharray',
@@ -125,13 +135,17 @@ def _sample_quad(points: list[tuple[float, float]], p0, p1, p2, steps: int) -> N
         ))
 
 
-def _flatten_path(d: str, curve_steps: int = 8) -> tuple[list[tuple[float, float]], bool]:
-    """Flatten M/L/H/V/C/Q/Z path data to a point list (curves are sampled).
+def _flatten_path(d: str, curve_steps: int = 8) -> list[tuple[list[tuple[float, float]], bool]]:
+    """Flatten M/L/H/V/C/Q/Z path data into subpaths of sampled points.
+
+    Each `M` starts a new subpath. The loop always consumes a token, so stray
+    numbers after `Z` end the parse instead of looping.
 
     shortcut: A/S/T arc/smooth commands stop the parse (points so far are kept);
     upgrade when real pages rely on them.
     """
     tokens = _PATH_TOKEN_RE.findall(d or '')
+    subpaths: list[tuple[list[tuple[float, float]], bool]] = []
     points: list[tuple[float, float]] = []
     closed = False
     x = y = start_x = start_y = 0.0
@@ -147,8 +161,9 @@ def _flatten_path(d: str, curve_steps: int = 8) -> tuple[list[tuple[float, float
         return [float(token) for token in chunk]
 
     while index < len(tokens):
-        if tokens[index][0].isalpha():
-            cmd = tokens[index]
+        token = tokens[index]
+        if token[0].isalpha():
+            cmd = token
             index += 1
             if cmd in 'Zz':
                 closed = True
@@ -156,14 +171,17 @@ def _flatten_path(d: str, curve_steps: int = 8) -> tuple[list[tuple[float, float
                 continue
             if cmd not in 'MmLlHhVvCcQq':
                 break
-        if not cmd:
-            break
+        elif not cmd or cmd in 'Zz':
+            break  # numbers with no drawing command, or a stray number after Z
         rel = cmd.islower()
         op = cmd.upper()
         if op == 'M':
             values = take(2)
             if values is None:
                 break
+            if points:
+                subpaths.append((points, closed))
+                points, closed = [], False
             x, y = (x + values[0], y + values[1]) if rel else (values[0], values[1])
             start_x, start_y = x, y
             points.append((x, y))
@@ -206,7 +224,9 @@ def _flatten_path(d: str, curve_steps: int = 8) -> tuple[list[tuple[float, float
             p1, p2 = (values[0], values[1]), (values[2], values[3])
             _sample_quad(points, p0, p1, p2, curve_steps)
             x, y = p2
-    return points, closed
+    if points:
+        subpaths.append((points, closed))
+    return subpaths
 
 
 class _PageConverter:
@@ -245,7 +265,9 @@ class _PageConverter:
         self.plan.commands.append((command, payload))
 
     def convert(self) -> PagePlan:
-        self._walk(self.root, {}, 1.0)
+        root = _attrs(self.root)
+        root_props = {key: value for key, value in root.items() if key in _INHERITED}
+        self._walk(self.root, root_props, _num(root.get('opacity'), 1.0))
         return self.plan
 
     def _walk(self, elem: ET.Element, inherited: dict[str, str], alpha: float) -> None:
@@ -267,6 +289,9 @@ class _PageConverter:
     def _paint(self, own: dict[str, str], props: dict[str, str], alpha: float, closed: bool) -> None:
         self._fill(own, props, alpha, closed)
         self._stroke(props)
+        # shortcut: only a bare rotate(deg) maps; rotate(deg cx cy), translate and
+        # scale are ignored (DeckCraft rotates about the shape centre); upgrade when
+        # real pages position shapes through transforms.
         rotate = re.search(r'rotate\(\s*([-+\d.eE]+)', own.get('transform', ''))
         if rotate:
             self._add('shape.rotate', {'deg': round(float(rotate.group(1)), 2)})
@@ -276,7 +301,7 @@ class _PageConverter:
 
     def _fill(self, own: dict[str, str], props: dict[str, str], alpha: float, closed: bool) -> None:
         fill = props.get('fill')
-        fill_alpha = alpha * _num(own.get('fill-opacity'), 1.0)
+        fill_alpha = alpha * _num(props.get('fill-opacity'), 1.0)
         payload: dict[str, Any] = {}
         if fill is None:
             if not closed:
@@ -372,6 +397,10 @@ class _PageConverter:
             'preset': 'roundRect' if rounded > 0 else 'rect',
             'rect': self._box(_num(own.get('x')), _num(own.get('y')), width, height),
         })
+        if rounded > 0:
+            # OOXML roundRect adj: 1/100000 of the short side, capped at half of it.
+            adjust = min(50000, round(rounded / min(width, height) * 100000))
+            self._add('shape.adjust', {'index': 0, 'value': adjust})
         self._paint(own, props, alpha, closed=True)
 
     def _emit_ellipse(self, own, props, alpha, cx: float, cy: float, rx: float, ry: float) -> None:
@@ -415,44 +444,91 @@ class _PageConverter:
         self._emit_points(own.get('points', ''), False, own, props, alpha)
 
     def _el_path(self, elem, own, props, alpha) -> None:
-        points, closed = _flatten_path(own.get('d', ''))
-        if len(points) < 2:
-            return
-        self._add('shape.freeform', {
-            'points': [self._pt(x, y) for x, y in points], 'closed': closed,
-        })
-        self._paint(own, props, alpha, closed=closed)
+        for points, closed in _flatten_path(own.get('d', '')):
+            if len(points) < 2:
+                continue
+            self._add('shape.freeform', {
+                'points': [self._pt(x, y) for x, y in points], 'closed': closed,
+            })
+            self._paint(own, props, alpha, closed=closed)
+
+    def _text_lines(self, elem: ET.Element, own: dict[str, str], props: dict[str, str]):
+        """Split a <text> element into rendered lines (tspan x/y/dy and own style)."""
+        cursor_y = _num(own.get('y'))
+        line_x, line_y = _num(own.get('x')), cursor_y
+        line_props = props
+        parts = [elem.text] if elem.text else []
+        lines: list[tuple[list[str], float, float, dict[str, str]]] = []
+        for child in elem:
+            if _local(child.tag) != 'tspan':
+                continue
+            child_own = _attrs(child)
+            child_props = {**props, **{key: value for key, value in child_own.items() if key in _INHERITED}}
+            next_x = _num(child_own['x']) if 'x' in child_own else None
+            next_y = _num(child_own['y']) if 'y' in child_own else cursor_y + _num(child_own.get('dy'))
+            # shortcut: a tspan without x continues the previous line's column, not
+            # the glyph cursor; upgrade if hand-authored pages rely on inline flow.
+            if next_y != line_y or (next_x is not None and next_x != line_x):
+                lines.append((parts, line_x, line_y, line_props))
+                parts = []
+                line_x = next_x if next_x is not None else line_x
+                line_props = child_props
+            elif not parts and next_x is not None:
+                line_x = next_x
+                line_props = child_props
+            line_y = next_y
+            cursor_y = next_y
+            parts.append(''.join(child.itertext()))
+            if child.tail:
+                parts.append(child.tail)
+        lines.append((parts, line_x, line_y, line_props))
+        for line_parts, x, y, line_styles in lines:
+            content = ' '.join(''.join(line_parts).split())
+            if content:
+                yield content, x, y, line_styles
 
     def _el_text(self, elem, own, props, alpha) -> None:
-        content = ' '.join(''.join(elem.itertext()).split())
-        if not content:
-            return
-        x, y = _num(own.get('x')), _num(own.get('y'))
+        for content, x, y, line_props in self._text_lines(elem, own, props):
+            self._emit_text_line(content, x, y, line_props, alpha)
+
+    def _emit_text_line(self, content: str, x: float, y: float, props: dict[str, str], alpha: float) -> None:
         size = _num(props.get('font-size'), 16.0)
+        size_pt = round(size * self.scale, 2)
         anchor = props.get('text-anchor', 'start')
-        # shortcut: no text measurement — average glyph advance is approximated
-        width = max(size, len(content) * size * 0.6)
-        left = x - (width / 2 if anchor == 'middle' else width if anchor == 'end' else 0.0)
+        family = (props.get('font-family') or '').split(',')[0].strip().strip('"\'')
+        weight = (props.get('font-weight') or '').strip().lower()
+        bold = weight in ('bold', 'bolder') or (weight.isdigit() and int(weight) >= 600)
+        # SVG text never wraps, so the box is the measured advance: DeckCraft shrinks
+        # a wrap=none box to the real text width, keeping its left edge.
+        width = measure_text(
+            content, size=size_pt, family=family or 'Calibri',
+            weight='bold' if bold else 'normal', include_headroom=False,
+        )
+        left = (x - self.vx) * self.scale - (
+            width / 2 if anchor == 'middle' else width if anchor == 'end' else 0.0
+        )
         self._add('insert.textBox', {
-            'rect': self._box(left, y - size * 0.8, width, size * 1.2), 'text': content,
+            'rect': [
+                round(left, 2), round((y - self.vy - size * _TEXT_ASCENT_EM) * self.scale, 2),
+                round(width, 2), round(size * self.scale * _TEXT_LINE_EM, 2),
+            ],
+            'text': content,
         })
         self._add('format.margins', {'left': 0, 'top': 0, 'right': 0, 'bottom': 0})
         self._add('format.wrap', {'on': False})
-        self._add('format.size', {'size': round(size * self.scale, 2)})
-        family = props.get('font-family')
+        self._add('format.size', {'size': size_pt})
         if family:
-            self._add('format.font', {'family': family.split(',')[0].strip().strip('"\'')})
+            self._add('format.font', {'family': family})
         color = _color(props.get('fill'))
         if color:
             self._add('format.color', {'color': color})
-        weight = (props.get('font-weight') or '').strip().lower()
-        if weight in ('bold', 'bolder') or (weight.isdigit() and int(weight) >= 600):
+        if bold:
             self._add('format.bold', {'on': True})
         if (props.get('font-style') or '').strip().lower() == 'italic':
             self._add('format.italic', {'on': True})
         if anchor in ('middle', 'end'):
             self._add('format.align', {'align': 'center' if anchor == 'middle' else 'right'})
-        text_alpha = alpha * _num(own.get('fill-opacity'), 1.0)
+        text_alpha = alpha * _num(props.get('fill-opacity'), 1.0)
         if text_alpha < 1:
             self._add('format.textTransparency', {'value': round(1 - text_alpha, 3)})
 
