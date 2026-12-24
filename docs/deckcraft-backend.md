@@ -28,14 +28,17 @@ substituted.
 ## Seam
 
 `skills/ppt-master/scripts/svg_to_pptx/pptx_package/cli.py::main` is the single entry
-point (`svg_to_pptx.py` is a thin wrapper). Add:
+point (`svg_to_pptx.py` is a thin wrapper). Done in task:5931 as a transitional seam:
 
 1. `--backend {pptx,deckcraft}` (default `pptx`).
-2. A narrow interface the exporters implement:
-   `export(svg_pages, project_ctx) -> artifacts`.
-   - `pptx` → existing `create_pptx_with_native_svg`.
-   - `deckcraft` → new package `svg_to_deckcraft/` (sibling of `svg_to_pptx/`).
-3. Nothing upstream reads `--backend`: SVG quality gates, notes, animation config and
+2. `--backend deckcraft` dispatches to `svg_to_deckcraft.export_deckcraft(project_path,
+   options) -> int` right after the flag-combination checks, before the upstream
+   project validation. The stub reports not-implemented and exits with code 1.
+3. Target interface (task:5932): move the dispatch behind the upstream validation
+   and pass the resolved SVG pages — `export(svg_pages, project_ctx) -> artifacts`
+   (`pptx` → existing `create_pptx_with_native_svg`, `deckcraft` → new package
+   `svg_to_deckcraft/`, sibling of `svg_to_pptx/`).
+4. Nothing upstream reads `--backend`: SVG quality gates, notes, animation config and
    delivery checks are backend-agnostic.
 
 ## Mapping: SVG → DeckCraft commands

@@ -2404,16 +2404,6 @@ Recorded narration:
     raw_argv = list(argv) if argv is not None else sys.argv[1:]
     legacy_native_objects = '--native-objects' in raw_argv
     args = parser.parse_args(raw_argv)
-    if args.backend == 'deckcraft':
-        # TODO(task:5932): dispatch after the SVG pages are resolved, so the
-        # DeckCraft backend reuses the upstream validation steps.
-        from svg_to_deckcraft import DeckcraftBackendError, export_deckcraft
-
-        try:
-            return export_deckcraft(Path(args.project_path), args)
-        except DeckcraftBackendError as exc:
-            print(f'Error: {exc}', file=sys.stderr)
-            return 1
     if args.draft and args.publish_draft:
         print("Error: --draft and --publish-draft are mutually exclusive.", file=sys.stderr)
         return 1
@@ -2424,6 +2414,17 @@ Recorded narration:
     if args.also_pdf and not args.publish_draft:
         print("Error: --also-pdf requires --publish-draft.", file=sys.stderr)
         return 1
+    if args.backend == 'deckcraft':
+        # Transitional seam (task:5931): the converter (task:5932) moves this
+        # dispatch behind the upstream validation steps and takes the resolved
+        # SVG pages, as described in docs/deckcraft-backend.md.
+        from svg_to_deckcraft import DeckcraftBackendError, export_deckcraft
+
+        try:
+            return export_deckcraft(Path(args.project_path), args)
+        except DeckcraftBackendError as exc:
+            print(f'Error: {exc}', file=sys.stderr)
+            return 1
     if args.publish_draft:
         project = Path(args.project_path)
         try:

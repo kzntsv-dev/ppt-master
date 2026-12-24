@@ -3,8 +3,9 @@
 The backend turns the same authored SVG pages into a DeckCraft command script,
 saves `.deckcraft`, and exports `.pptx` through `deckcraft-cli`.
 
-Status: seam only (task:5931). `export_deckcraft` is wired into the CLI
-`--backend deckcraft` switch and reports that conversion is not implemented yet.
+Status: transitional seam (task:5931). `export_deckcraft` is wired into the CLI
+`--backend deckcraft` switch and raises `DeckcraftBackendError` until the
+converter lands (task:5932), at which point it returns a process exit code.
 """
 
 from __future__ import annotations
@@ -17,8 +18,8 @@ class DeckcraftBackendError(RuntimeError):
     """Raised when the DeckCraft backend cannot export a project."""
 
 
-def export_deckcraft(project_path: Path, options: Any | None = None) -> int:
-    """Export a project through DeckCraft. Returns a process exit code.
+def export_deckcraft(project_path: Path, options: Any) -> int:
+    """Export a project through DeckCraft; returns a process exit code.
 
     TODO(task:5932): SVG -> DeckCraft commands -> `.deckcraft` -> `.pptx`.
     """
