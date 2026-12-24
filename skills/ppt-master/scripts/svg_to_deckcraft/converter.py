@@ -7,6 +7,8 @@ Converts one authored SVG page (subset of SVG) into DeckCraft `run` commands
 in docs/deckcraft-backend.md. Primitives (shapes, text, images, fills, strokes,
 effects, rotation) plus the `data-pptx-replace-with` chart/table groups, which
 become native DeckCraft charts and tables instead of their fallback shapes.
+Slide transitions and object animations are resolved by `svg_to_deckcraft.motion`
+from the CLI flags and the project's `animations.json`.
 
 Usage:
     Imported by `svg_to_deckcraft.export_deckcraft`; not a standalone CLI.
@@ -25,6 +27,7 @@ from __future__ import annotations
 import base64
 import json
 import math
+import random
 import re
 import sys
 from dataclasses import dataclass, field
@@ -39,6 +42,7 @@ if str(_SCRIPTS_DIR) not in sys.path:
 from svg_to_pptx.drawingml.utils import parse_font_family  # noqa: E402
 # Upstream already owns marker discovery, payload loading and chart normalization;
 # reuse, never re-parse here.
+from svg_to_pptx.animation_config import is_chrome_id  # noqa: E402
 from svg_to_pptx.native_objects.chart_data import (  # noqa: E402
     _chart_grouping,
     _chart_kind,
@@ -53,8 +57,10 @@ from svg_to_pptx.native_objects.marker_attributes import (  # noqa: E402
     native_replacement_kind,
 )
 from svg_to_pptx.native_objects.marker_common import _inferred_bounds, _load_payload  # noqa: E402
+from svg_to_pptx.semantic_markers import is_static_page_frame  # noqa: E402
 from semantic_table import expand_semantic_table_payload  # noqa: E402
 from svg_to_pptx.native_objects.table import _table_header_rows  # noqa: E402
+from svg_to_deckcraft.motion import AnimationRequest, slide_motion  # noqa: E402
 from text_measure import measure_text  # noqa: E402
 
 SLIDE_WIDTH = 960.0
@@ -98,6 +104,21 @@ _CHART_TYPES = {
 _LEGEND_POSITIONS = {'top': 't', 'bottom': 'b', 'left': 'l', 'right': 'r'}
 _TABLE_ALIGN = {'l': 'left', 'ctr': 'center', 'c': 'center', 'r': 'right'}
 _BOX_KEYS = ('x', 'y', 'width', 'height')
+# Every command that inserts exactly one DeckCraft shape (and so consumes one
+# shape id); used to map SVG groups onto DeckCraft ids.
+_SHAPE_COMMANDS = frozenset({
+    'shape.insert', 'shape.freeform', 'insert.textBox', 'insert.picture',
+    'insert.chart', 'insert.table',
+})
+
+
+@dataclass
+class ShapeGroup:
+    """One top-level SVG group (or primitive fallback) and the shapes it emitted."""
+
+    id: str
+    refs: tuple[int, ...]
+    chrome: bool = False
 
 
 @dataclass
@@ -107,6 +128,10 @@ class PagePlan:
     size: tuple[float, float]
     commands: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    # command index of every shape-creating command, in order (ref -> index)
+    shape_commands: list[int] = field(default_factory=list)
+    groups: list[ShapeGroup] = field(default_factory=list)
+    primitives: list[ShapeGroup] = field(default_factory=list)
 
 
 def _local(tag: str) -> str:
@@ -323,31 +348,62 @@ class _PageConverter:
         ]
 
     def _add(self, command: str, payload: dict[str, Any]) -> None:
+        if command in _SHAPE_COMMANDS:
+            self.plan.shape_commands.append(len(self.plan.commands))
         self.plan.commands.append((command, payload))
 
     def convert(self) -> PagePlan:
         root = _attrs(self.root)
         root_props = {key: value for key, value in root.items() if key in _INHERITED}
-        self._walk(self.root, root_props, _num(root.get('opacity'), 1.0))
+        alpha = _num(root.get('opacity'), 1.0)
+        for child in self.root:
+            before = len(self.plan.shape_commands)
+            self._walk_one(child, root_props, alpha)
+            refs = tuple(range(before, len(self.plan.shape_commands)))
+            if not refs:
+                continue
+            tag = _local(child.tag)
+            if tag == 'g':
+                group = self._shape_group(child, refs)
+                if group is not None:
+                    self.plan.groups.append(group)
+            elif tag not in _NON_RENDERED:
+                self.plan.primitives.append(ShapeGroup(child.get('id') or tag, refs))
         return self.plan
+
+    def _shape_group(self, elem: ET.Element, refs: tuple[int, ...]) -> ShapeGroup | None:
+        """Animatable top-level group: named, non-structural, chrome flagged like upstream."""
+        elem_id = (elem.get('id') or '').strip()
+        if not elem_id or elem.get('data-pptx-layer') is not None:
+            return None
+        role, placeholder = elem.get('data-pptx-role'), elem.get('data-pptx-placeholder')
+        chrome = (
+            is_static_page_frame(role, placeholder)
+            if role is not None or placeholder is not None
+            else is_chrome_id(elem_id)
+        )
+        return ShapeGroup(elem_id, refs, chrome)
 
     def _walk(self, elem: ET.Element, inherited: dict[str, str], alpha: float) -> None:
         for child in elem:
-            tag = _local(child.tag)
-            if tag in _NON_RENDERED:
-                continue
-            own = _attrs(child)
-            props = {**inherited, **{key: value for key, value in own.items() if key in _INHERITED}}
-            child_alpha = alpha * _num(own.get('opacity'), 1.0) if 'opacity' in own else alpha
-            if tag in ('g', 'a', 'svg'):
-                if tag == 'g' and self._native_object(child):
-                    continue
-                self._walk(child, props, child_alpha)
-                continue
-            handler = getattr(self, f'_el_{tag}', None)
-            if handler is None:
-                continue  # shortcut: unsupported elements (<use>, <mask>, ...) are skipped
-            handler(child, own, props, child_alpha)
+            self._walk_one(child, inherited, alpha)
+
+    def _walk_one(self, child: ET.Element, inherited: dict[str, str], alpha: float) -> None:
+        tag = _local(child.tag)
+        if tag in _NON_RENDERED:
+            return
+        own = _attrs(child)
+        props = {**inherited, **{key: value for key, value in own.items() if key in _INHERITED}}
+        child_alpha = alpha * _num(own.get('opacity'), 1.0) if 'opacity' in own else alpha
+        if tag in ('g', 'a', 'svg'):
+            if tag == 'g' and self._native_object(child):
+                return
+            self._walk(child, props, child_alpha)
+            return
+        handler = getattr(self, f'_el_{tag}', None)
+        if handler is None:
+            return  # shortcut: unsupported elements (<use>, <mask>, ...) are skipped
+        handler(child, own, props, child_alpha)
 
     def _paint(self, own: dict[str, str], props: dict[str, str], alpha: float, closed: bool) -> None:
         self._fill(own, props, alpha, closed)
@@ -1012,24 +1068,116 @@ def convert_svg(svg_text: str, base_dir: Path | None = None) -> PagePlan:
     return _PageConverter(root, base_dir).convert()
 
 
-def command_file_text(pages: list[Path], warnings: list[str] | None = None) -> str:
-    """Build the `deckcraft-cli run --cmd-file` text for the given SVG page files.
+def _warn(page_name: str, message: str, warnings: list[str] | None) -> None:
+    print(f'Warning: deckcraft converter, {page_name}: {message}', file=sys.stderr)
+    if warnings is not None:
+        warnings.append(f'{page_name}: {message}')
 
-    Converter warnings go to stderr and, when `warnings` is given, are appended there
-    as `<page>: <message>` so the caller can persist them next to the command file.
-    """
+
+@dataclass
+class CommandScript:
+    """DeckCraft command lines plus animation rows waiting for their shape ids."""
+
+    lines: list[str]
+    # global shape ref -> line index of the command that creates the shape
+    shape_lines: list[int] = field(default_factory=list)
+    # (insert line, page name, rows); each row's refs are global shape refs
+    animations: list[tuple[int, str, list[AnimationRequest]]] = field(default_factory=list)
+
+    def render(self, shape_ids: dict[int, int] | None = None,
+               warnings: list[str] | None = None) -> str:
+        """Render the command text; with shape ids, insert the animation.add lines."""
+        lines = list(self.lines)
+        if shape_ids is not None:
+            for position, page_name, rows in reversed(self.animations):
+                additions: list[str] = []
+                for row in rows:
+                    ids = [shape_ids[ref] for ref in row.refs if ref in shape_ids]
+                    if not ids:
+                        if warnings is not None:
+                            warnings.append(f'{page_name}: animation skipped, DeckCraft shape id unknown')
+                        continue
+                    additions.append(_line('animation.add', {**row.payload, 'ids': [ids[0]]}))
+                    for shape_id in ids[1:]:
+                        # Extra shapes of one SVG group join the group's animation step.
+                        additions.append(_line('animation.add', {
+                            **row.payload, 'start': 'withPrevious', 'ids': [shape_id],
+                        }))
+                lines[position:position] = additions
+        return '\n'.join(lines) + '\n'
+
+
+def build_script(pages: list[Path], warnings: list[str] | None = None,
+                 motion: Any = None) -> CommandScript:
+    """Convert the SVG pages into DeckCraft commands plus the pending motion rows."""
     lines: list[str] = []
+    shape_lines: list[int] = []
+    animations: list[tuple[int, str, list[AnimationRequest]]] = []
+    rng: random.Random | None = None
+    offset = 0
+    if motion is not None:
+        seed = json.dumps({
+            'animation': motion.animation,
+            'config': motion.config,
+            'slides': [page.name for page in pages],
+        }, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+        rng = random.Random(seed)
     for index, page in enumerate(pages):
         plan = convert_svg(page.read_text(encoding='utf-8'), page.parent)
         for warning in plan.warnings:
-            print(f'Warning: deckcraft converter, {page.name}: {warning}', file=sys.stderr)
-            if warnings is not None:
-                warnings.append(f'{page.name}: {warning}')
+            _warn(page.name, warning, warnings)
         if index == 0:
             opening: dict[str, Any] = {'blank': True}
             if abs(plan.size[1] - SLIDE_HEIGHT) > 0.01:
                 opening['size'] = list(plan.size)
             lines.append(_line('file.new', opening))
         lines.append(_line('slide.new', {'layout': 'blank'}))
+        base = len(lines)
+        shape_base = len(shape_lines)
+        shape_lines.extend(base + command_index for command_index in plan.shape_commands)
         lines.extend(_line(command, payload) for command, payload in plan.commands)
-    return '\n'.join(lines) + '\n'
+        if motion is not None:
+            slide, offset = slide_motion(motion, page.stem, plan, rng, offset)
+            for warning in slide.warnings:
+                _warn(page.name, warning, warnings)
+            lines.extend(_line(command, payload) for command, payload in slide.commands)
+            if slide.animations:
+                animations.append((len(lines), page.name, [
+                    AnimationRequest(row.payload, tuple(shape_base + ref for ref in row.refs))
+                    for row in slide.animations
+                ]))
+    return CommandScript(lines, shape_lines, animations)
+
+
+def shape_ids_from_answers(output: str, command_count: int,
+                           shape_lines: list[int]) -> dict[int, int] | None:
+    """Map shape refs to DeckCraft ids from a `deckcraft-cli run --print` transcript."""
+    lines = output.splitlines()
+    if len(lines) != command_count:
+        return None
+    answers: list[Any] = []
+    for line in lines:
+        if ' → ' not in line:
+            return None
+        try:
+            answers.append(json.loads(line.split(' → ', 1)[1]))
+        except ValueError:
+            return None
+    ids: dict[int, int] = {}
+    for ref, line_index in enumerate(shape_lines):
+        answer = answers[line_index]
+        if isinstance(answer, dict) and isinstance(answer.get('id'), int):
+            ids[ref] = answer['id']
+    return ids or None
+
+
+def command_file_text(pages: list[Path], warnings: list[str] | None = None,
+                      motion: Any = None, shape_ids: dict[int, int] | None = None) -> str:
+    """Build the `deckcraft-cli run --cmd-file` text for the given SVG page files.
+
+    Converter warnings go to stderr and, when `warnings` is given, are appended there
+    as `<page>: <message>` so the caller can persist them next to the command file.
+    `motion` adds `transition.*` commands; `shape_ids` (resolved from a `--print`
+    probe run) adds the `animation.add` commands.
+    """
+    return build_script(pages, warnings, motion).render(shape_ids, warnings)

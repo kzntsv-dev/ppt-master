@@ -32,7 +32,8 @@ if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
 from svg_to_pptx.pptx_package.discovery import find_svg_files  # noqa: E402
-from svg_to_deckcraft.converter import command_file_text  # noqa: E402
+from svg_to_deckcraft.converter import build_script, shape_ids_from_answers  # noqa: E402
+from svg_to_deckcraft.motion import resolve_motion  # noqa: E402
 
 
 class DeckcraftBackendError(RuntimeError):
@@ -95,11 +96,39 @@ def export_deckcraft(project_path: Path, options: Any) -> int:
     # Diagnostics stay in the project's validation/ tree, not next to the deliverable.
     command_file = project_path / 'validation' / f'{pptx_path.stem}.commands.txt'
     command_file.parent.mkdir(parents=True, exist_ok=True)
+    motion = resolve_motion(project_path, options)
     warnings: list[str] = []
+    for warning in motion.warnings:
+        print(f'Warning: deckcraft converter: {warning}', file=sys.stderr)
+        warnings.append(warning)
     try:
-        command_file.write_text(command_file_text(pages, warnings), encoding='utf-8')
+        script = build_script(pages, warnings, motion)
     except (OSError, ValueError) as exc:
         raise DeckcraftBackendError(f'DeckCraft backend: cannot convert SVG pages: {exc}') from exc
+    command_file.write_text(script.render(), encoding='utf-8')
+    if script.animations:
+        # Object animations target DeckCraft shape ids, which only exist once the
+        # commands run; a --print probe run reads them back before the real export.
+        probe = subprocess.run(
+            [cli, 'run', '--cmd-file', str(command_file.resolve()), '--print'],
+            capture_output=True, text=True, encoding='utf-8', errors='replace',
+        )
+        if probe.returncode != 0:
+            detail = (probe.stderr or probe.stdout).strip()
+            print(
+                f'Error: deckcraft-cli run failed (exit {probe.returncode}): {detail}',
+                file=sys.stderr,
+            )
+            return 1
+        shape_ids = shape_ids_from_answers(probe.stdout, len(script.lines), script.shape_lines)
+        if shape_ids is None:
+            warnings.append(
+                'DeckCraft backend: object animations skipped; shape ids could not be read '
+                'from the deckcraft-cli --print answers',
+            )
+            print(f'Warning: deckcraft converter: {warnings[-1]}', file=sys.stderr)
+        else:
+            command_file.write_text(script.render(shape_ids, warnings), encoding='utf-8')
     warning_file = command_file.with_name(f'{pptx_path.stem}.warnings.txt')
     if warnings:
         warning_file.write_text('\n'.join(warnings) + '\n', encoding='utf-8')

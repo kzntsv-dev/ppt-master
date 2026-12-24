@@ -23,7 +23,13 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 from svg_to_deckcraft import _svg_pages, export_deckcraft, find_deckcraft_cli  # noqa: E402
-from svg_to_deckcraft.converter import command_file_text, convert_svg  # noqa: E402
+from svg_to_deckcraft.converter import (  # noqa: E402
+    build_script,
+    command_file_text,
+    convert_svg,
+    shape_ids_from_answers,
+)
+from svg_to_deckcraft.motion import resolve_motion, slide_motion  # noqa: E402
 from text_measure import measure_text  # noqa: E402
 
 
@@ -874,6 +880,337 @@ class NativeObjectTests(unittest.TestCase):
         off = re.search(r'<a:off x="(-?\d+)" y="(-?\d+)"/>', sp)
         width = measure_text('91.79%', size=13.5, family='Arial', weight='bold', include_headroom=False)
         self.assertAlmostEqual(int(off.group(1)) / 12700, 162 * 0.75 + (90 * 0.75 - width) / 2, delta=1.0)
+
+
+MOTION_SVG = _page(
+    '<g id="title"><text x="60" y="90" font-size="44" fill="#111111">Title</text></g>'
+    '<g id="chart"><rect x="100" y="200" width="400" height="200" fill="#336699"/></g>'
+)
+
+
+def _motion_page(tmp: str, svg: str = MOTION_SVG, config: dict | str | None = None,
+                 name: str = 'p01.svg') -> tuple[Path, Path]:
+    project = Path(tmp) / 'demo'
+    (project / 'svg_output').mkdir(parents=True, exist_ok=True)
+    page = project / 'svg_output' / name
+    page.write_text(svg, encoding='utf-8')
+    if config is not None:
+        text = config if isinstance(config, str) else json.dumps(config)
+        (project / 'animations.json').write_text(text, encoding='utf-8')
+    return project, page
+
+
+def _slide_motion(tmp: str, options, config=None, svg=MOTION_SVG, name='p01.svg'):
+    project, page = _motion_page(tmp, svg, config, name)
+    settings = resolve_motion(project, options)
+    plan = convert_svg(page.read_text(encoding='utf-8'), page.parent)
+    slide, _ = slide_motion(settings, page.stem, plan)
+    return slide, settings
+
+
+class TransitionMappingTests(unittest.TestCase):
+    def _slide(self, options, config=None):
+        with tempfile.TemporaryDirectory() as tmp:
+            return _slide_motion(tmp, options, config)
+
+    def test_cli_transition_becomes_transition_set_with_duration(self) -> None:
+        slide, settings = self._slide(SimpleNamespace(transition='push', transition_duration=1.5))
+        self.assertEqual(slide.commands, [('transition.set', {'kind': 'push', 'duration': 1500})])
+        self.assertEqual(settings.warnings, [])
+
+    def test_default_transition_is_fade_400_ms(self) -> None:
+        slide, _ = self._slide(SimpleNamespace())
+        self.assertEqual(slide.commands, [('transition.set', {'kind': 'fade', 'duration': 400})])
+
+    def test_legacy_transition_alias_warns_and_uses_the_canonical_kind(self) -> None:
+        slide, settings = self._slide(SimpleNamespace(transition='wedge'))
+        self.assertEqual(slide.commands, [('transition.set', {'kind': 'clock', 'duration': 400})])
+        self.assertTrue(any('wedge' in warning for warning in settings.warnings))
+
+    def test_unknown_transition_warns_and_falls_back_to_fade(self) -> None:
+        slide, settings = self._slide(SimpleNamespace(transition='bogus'))
+        self.assertEqual(slide.commands, [('transition.set', {'kind': 'fade', 'duration': 400})])
+        self.assertTrue(any('bogus' in warning for warning in settings.warnings))
+
+    def test_sidecar_defaults_carry_effect_duration_and_auto_advance(self) -> None:
+        config = {
+            'version': 1,
+            'defaults': {'transition': {'effect': 'wipe', 'duration': 2, 'auto_advance': 5}},
+        }
+        slide, _ = self._slide(SimpleNamespace(), config)
+        self.assertEqual(slide.commands, [
+            ('transition.set', {'kind': 'wipe', 'duration': 2000}),
+            ('transition.timing', {'after': 5000}),
+        ])
+
+    def test_slide_transition_overrides_the_sidecar_defaults(self) -> None:
+        config = {
+            'version': 1,
+            'defaults': {'transition': {'effect': 'wipe', 'duration': 2}},
+            'slides': {'p01': {'transition': {'effect': 'cover', 'duration': 1.2, 'auto_advance': 0}}},
+        }
+        slide, settings = self._slide(SimpleNamespace(), config)
+        self.assertEqual(slide.commands, [
+            ('transition.set', {'kind': 'cover', 'duration': 1200}),
+            ('transition.timing', {'after': 0}),
+        ])
+        self.assertEqual(settings.warnings, [])
+
+    def test_cli_transition_beats_the_slide_effect_but_keeps_its_duration(self) -> None:
+        config = {'version': 1, 'slides': {'p01': {'transition': {'effect': 'cover', 'duration': 1.2}}}}
+        slide, _ = self._slide(SimpleNamespace(transition='push'), config)
+        self.assertEqual(slide.commands, [('transition.set', {'kind': 'push', 'duration': 1200})])
+
+    def test_none_transition_keeps_only_the_auto_advance_timing(self) -> None:
+        slide, _ = self._slide(SimpleNamespace(transition='none', auto_advance=3))
+        self.assertEqual(slide.commands, [('transition.timing', {'after': 3000})])
+
+    def test_no_animations_emits_no_motion(self) -> None:
+        slide, _ = self._slide(SimpleNamespace(no_animations=True, transition='push', animation='auto'))
+        self.assertEqual(slide.commands, [])
+        self.assertEqual(slide.animations, [])
+
+    def test_kiosk_warns_about_the_missing_command(self) -> None:
+        slide, settings = self._slide(SimpleNamespace(kiosk=True, auto_advance=2))
+        self.assertEqual(slide.commands, [
+            ('transition.set', {'kind': 'fade', 'duration': 400}),
+            ('transition.timing', {'after': 2000}),
+        ])
+        self.assertTrue(any('kiosk' in warning for warning in settings.warnings))
+
+    def test_transition_effect_options_warn_and_keep_the_kind(self) -> None:
+        config = {
+            'version': 1,
+            'slides': {'p01': {'transition': {'effect': 'push', 'effect_options': {'direction': 'left'}}}},
+        }
+        slide, settings = self._slide(SimpleNamespace(), config)
+        self.assertEqual(slide.commands, [('transition.set', {'kind': 'push', 'duration': 400})])
+        self.assertTrue(any('effect_options' in warning for warning in slide.warnings + settings.warnings))
+
+
+class AnimationMappingTests(unittest.TestCase):
+    def _slide(self, options, config=None, svg=MOTION_SVG):
+        with tempfile.TemporaryDirectory() as tmp:
+            return _slide_motion(tmp, options, config, svg)
+
+    def test_auto_mode_maps_title_and_chart_with_delay_order(self) -> None:
+        slide, settings = self._slide(SimpleNamespace(animation='auto'))
+        self.assertEqual([row.payload for row in slide.animations], [
+            {'effect': 'fade', 'class': 'entrance', 'start': 'afterPrevious', 'duration': 400, 'delay': 0},
+            {'effect': 'wipe', 'class': 'entrance', 'start': 'afterPrevious', 'duration': 400, 'delay': 200},
+        ])
+        self.assertEqual([row.refs for row in slide.animations], [(0,), (1,)])
+        self.assertEqual(settings.warnings + slide.warnings, [])
+
+    def test_with_previous_trigger_starts_every_group_together(self) -> None:
+        slide, _ = self._slide(SimpleNamespace(animation='auto', animation_trigger='with-previous'))
+        self.assertEqual(
+            [(row.payload['start'], row.payload['delay']) for row in slide.animations],
+            [('withPrevious', 0), ('withPrevious', 0)],
+        )
+
+    def test_explicit_animation_applies_to_every_group(self) -> None:
+        slide, _ = self._slide(SimpleNamespace(animation='entrance_fly'))
+        self.assertEqual([row.payload['effect'] for row in slide.animations], ['fly', 'fly'])
+
+    def test_auto_mode_skips_chrome_groups(self) -> None:
+        svg = _page(
+            '<g id="background"><rect x="0" y="0" width="1280" height="720" fill="#FFFFFF"/></g>'
+            '<g id="title"><text x="60" y="90" font-size="44" fill="#111111">Title</text></g>'
+        )
+        slide, _ = self._slide(SimpleNamespace(animation='auto'), svg=svg)
+        self.assertEqual([row.payload['effect'] for row in slide.animations], ['fade'])
+
+    def test_sidecar_group_effects_override_order_and_timing(self) -> None:
+        config = {
+            'version': 1,
+            'slides': {'p01': {
+                'animation': {'effect': 'none'},
+                'groups': {
+                    'chart': {'effect': 'entrance_zoom', 'order': 1, 'duration': 0.8,
+                              'delay': 0.5, 'trigger': 'on-click'},
+                    'title': {'effect': 'entrance_fade', 'order': 2},
+                },
+            }},
+        }
+        slide, _ = self._slide(SimpleNamespace(), config)
+        self.assertEqual([row.payload for row in slide.animations], [
+            {'effect': 'zoom', 'class': 'entrance', 'start': 'onClick', 'duration': 800, 'delay': 500},
+            {'effect': 'fade', 'class': 'entrance', 'start': 'afterPrevious', 'duration': 400, 'delay': 200},
+        ])
+
+    def test_sidecar_group_effects_work_without_a_deck_animation(self) -> None:
+        config = {
+            'version': 1,
+            'slides': {'p01': {'groups': {'title': {'effect': 'entrance_fade'}}}},
+        }
+        slide, _ = self._slide(SimpleNamespace(), config)
+        self.assertEqual([row.payload['effect'] for row in slide.animations], ['fade'])
+
+    def test_unmapped_effect_warns_and_keeps_the_other_rows(self) -> None:
+        config = {
+            'version': 1,
+            'slides': {'p01': {'groups': {
+                'chart': {'effect': 'entrance_plus'},
+                'title': {'effect': 'entrance_fade'},
+            }}},
+        }
+        slide, _ = self._slide(SimpleNamespace(), config)
+        self.assertEqual([row.payload['effect'] for row in slide.animations], ['fade'])
+        self.assertTrue(any('entrance_plus' in warning for warning in slide.warnings))
+
+    def test_unknown_animation_request_warns_and_disables_object_animations(self) -> None:
+        slide, settings = self._slide(SimpleNamespace(animation='bogus'))
+        self.assertEqual(slide.animations, [])
+        self.assertTrue(any('bogus' in warning for warning in settings.warnings))
+
+    def test_invalid_sidecar_json_warns_and_is_ignored(self) -> None:
+        slide, settings = self._slide(SimpleNamespace(), config='{not json')
+        self.assertEqual(slide.commands, [('transition.set', {'kind': 'fade', 'duration': 400})])
+        self.assertTrue(any('animations.json' in warning for warning in settings.warnings))
+
+    def test_empty_sidecar_config_keeps_the_defaults(self) -> None:
+        slide, settings = self._slide(SimpleNamespace(animation='auto'), config={})
+        self.assertEqual(slide.commands, [('transition.set', {'kind': 'fade', 'duration': 400})])
+        self.assertTrue(slide.animations)
+        self.assertEqual(settings.warnings, [])
+
+    def test_sidecar_group_missing_from_the_slide_warns(self) -> None:
+        config = {
+            'version': 1,
+            'slides': {'p01': {'groups': {'ghost': {'effect': 'entrance_fade'}}}},
+        }
+        slide, _ = self._slide(SimpleNamespace(), config)
+        self.assertEqual(slide.animations, [])
+        self.assertTrue(any('ghost' in warning for warning in slide.warnings))
+
+    def test_command_script_renders_animation_add_with_resolved_ids(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            project, page = _motion_page(tmp)
+            settings = resolve_motion(project, SimpleNamespace(animation='auto'))
+            script = build_script([page], motion=settings)
+            self.assertEqual(len(script.animations), 1)
+            position, name, _rows = script.animations[0]
+            self.assertEqual((position, name), (len(script.lines), 'p01.svg'))
+            text = script.render({0: 258, 1: 259})
+        lines = [line for line in text.splitlines() if line.startswith('animation.add=')]
+        payloads = [json.loads(line.split('=', 1)[1]) for line in lines]
+        self.assertEqual(payloads, [
+            {'effect': 'fade', 'class': 'entrance', 'start': 'afterPrevious',
+             'duration': 400, 'delay': 0, 'ids': [258]},
+            {'effect': 'wipe', 'class': 'entrance', 'start': 'afterPrevious',
+             'duration': 400, 'delay': 200, 'ids': [259]},
+        ])
+
+    def test_multi_shape_group_animates_every_shape_with_previous(self) -> None:
+        svg = _page(
+            '<g id="title">'
+            '<rect x="10" y="10" width="100" height="50" fill="#123456"/>'
+            '<text x="60" y="90" font-size="44" fill="#111111">Title</text>'
+            '</g>'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            project, page = _motion_page(tmp, svg=svg)
+            settings = resolve_motion(project, SimpleNamespace(animation='auto'))
+            script = build_script([page], motion=settings)
+            text = script.render({0: 258, 1: 259})
+        payloads = [
+            json.loads(line.split('=', 1)[1])
+            for line in text.splitlines() if line.startswith('animation.add=')
+        ]
+        self.assertEqual(
+            [(payload['effect'], payload['start'], payload['ids']) for payload in payloads],
+            [('fade', 'afterPrevious', [258]), ('fade', 'withPrevious', [259])],
+        )
+
+    def test_path_preset_reuses_the_upstream_motion_path_string(self) -> None:
+        config = {'version': 1, 'slides': {'p01': {'groups': {'title': {'effect': 'path_right'}}}}}
+        slide, _ = self._slide(SimpleNamespace(), config)
+        self.assertEqual(slide.animations[0].payload, {
+            'effect': 'customPath', 'class': 'path', 'path': 'M 0 0 L 0.25 0 E',
+            'start': 'afterPrevious', 'duration': 400, 'delay': 0,
+        })
+
+    def test_unmapped_timing_modifiers_warn_and_keep_the_row(self) -> None:
+        config = {
+            'version': 1,
+            'slides': {'p01': {'groups': {'chart': {
+                'effect': 'entrance_fade', 'repeat_count': 2, 'after_effect': 'hide',
+            }}}},
+        }
+        slide, _ = self._slide(SimpleNamespace(), config)
+        self.assertEqual([row.payload['effect'] for row in slide.animations], ['fade'])
+        self.assertTrue(any('repeat_count' in warning for warning in slide.warnings))
+        self.assertTrue(any('after_effect' in warning for warning in slide.warnings))
+
+    def test_probe_answers_map_shape_refs_to_ids(self) -> None:
+        output = (
+            'file.new → {"document":1,"slides":0}\n'
+            'slide.new → {"id":257,"index":0}\n'
+            'shape.insert → {"id":258}\n'
+            'format.wrap → null\n'
+        )
+        self.assertEqual(shape_ids_from_answers(output, 4, [2]), {0: 258})
+        self.assertIsNone(shape_ids_from_answers(output, 5, [2]))
+        self.assertIsNone(shape_ids_from_answers('not an answer line\n', 1, [0]))
+
+
+class ExportMotionTests(unittest.TestCase):
+    @unittest.skipUnless(find_deckcraft_cli(), 'deckcraft-cli not found in PATH')
+    def test_exported_pptx_has_transition_and_animation_xml(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            project, _ = _motion_page(tmp)
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rc = export_deckcraft(project, SimpleNamespace(
+                    output=None, source=None, transition='push', transition_duration=0.6,
+                    animation='auto',
+                ))
+            self.assertEqual(rc, 0, err.getvalue())
+            pptx = project / 'exports' / 'demo_DECKCRAFT.pptx'
+            with zipfile.ZipFile(pptx) as archive:
+                slide = archive.read('ppt/slides/slide1.xml').decode('utf-8')
+        self.assertIn('<p:transition', slide)
+        self.assertIn('p14:dur="600"', slide)
+        self.assertIn('<p:timing', slide)
+        self.assertTrue('<p:animEffect' in slide or '<p:par' in slide)
+        self.assertIn('<p:spTgt spid=', slide)
+
+    @unittest.skipUnless(find_deckcraft_cli(), 'deckcraft-cli not found in PATH')
+    def test_exported_pptx_records_auto_advance_timing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            project, _ = _motion_page(tmp)
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rc = export_deckcraft(project, SimpleNamespace(
+                    output=None, source=None, transition='none', auto_advance=2.5,
+                ))
+            self.assertEqual(rc, 0, err.getvalue())
+            pptx = project / 'exports' / 'demo_DECKCRAFT.pptx'
+            with zipfile.ZipFile(pptx) as archive:
+                slide = archive.read('ppt/slides/slide1.xml').decode('utf-8')
+        self.assertIn('advTm="2500"', slide)
+        self.assertNotIn('<p:push', slide)
+
+    @unittest.skipUnless(find_deckcraft_cli(), 'deckcraft-cli not found in PATH')
+    def test_invalid_sidecar_warns_but_the_export_succeeds(self) -> None:
+        config = {
+            'version': 1,
+            'slides': {'p01': {
+                'transition': {'effect': 'bogus'},
+                'groups': {'title': {'effect': 'bogus_enter'}},
+            }},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            project, _ = _motion_page(tmp, config=config)
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rc = export_deckcraft(project, SimpleNamespace(output=None, source=None))
+            self.assertEqual(rc, 0, err.getvalue())
+            self.assertTrue((project / 'exports' / 'demo_DECKCRAFT.pptx').is_file())
+            warning_file = project / 'validation' / 'demo_DECKCRAFT.warnings.txt'
+            self.assertTrue(warning_file.is_file(), err.getvalue())
+            self.assertIn('animations.json', warning_file.read_text(encoding='utf-8'))
 
 
 if __name__ == '__main__':
