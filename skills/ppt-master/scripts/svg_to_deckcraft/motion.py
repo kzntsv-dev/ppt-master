@@ -113,8 +113,8 @@ _TRANSITIONS = {
 # the upstream default preset (verified on deckcraft-cli 0.20.0 by exporting each
 # kind and comparing the resulting XML with upstream `pptx_transitions` specs).
 # The values below normalise DeckCraft's own defaults: DeckCraft defaults to `l` for
-# cover/uncover/vortex/cube/orbit, `u` for pan, `invX="1"` for wind/airplane/origami;
-# the option `r` (or the derived option) removes those differences. Kinds not listed
+# cover/uncover/vortex/cube/orbit, `u` for pan, `invX="1"` for wind/airplane/origami
+# and `vert` for window; the option below removes each difference. Kinds not listed
 # already default to the upstream preset.
 _TRANSITION_OPTIONS = {
     'push': 'r',
@@ -216,7 +216,7 @@ _START = {
 # DeckCraft effect id -> {upstream effect_options.direction -> `animation.add.option`}
 # (verified on deckcraft-cli 0.20.0 by exporting every option and comparing the
 # `animEffect filter` with the upstream preset rowXml). Effects missing here have
-# no DeckCraft direction option for the same filter (peek slides instead of wipes).
+# no DeckCraft direction option for the same filter.
 _DIRECTION_OPTIONS = {
     'fly': {
         'up': 't', 'right': 'r', 'down': 'b', 'left': 'l',
