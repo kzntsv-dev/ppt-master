@@ -43,26 +43,42 @@ point (`svg_to_pptx.py` is a thin wrapper). Done in task:5931 as a transitional 
 
 ## Mapping: SVG → DeckCraft commands
 
-| SVG / pipeline feature | DeckCraft command |
-|---|---|
-| `<rect>`, `<circle>`, `<ellipse>`, `<line>`, polygons | `shape.insert` (presets), `shape.freeform` (paths) |
-| `<text>`, `<tspan>` | `insert.textBox` + `format.*` (size, font, colour, bold, bullets) |
-| `<image>` (data or path) | `insert.picture` (`data` base64) |
-| fills: solid | `shape.fill {color}` |
-| fills: linear/radial gradient | `shape.fill {gradient}` |
-| stroke, shadow, glow, soft edges, bevel | `shape.line`, `shape.effects` |
-| rotation / flips | `shape.rotate`, `shape.flip` |
-| transparency | `shape.fill` alpha, `format.textTransparency` |
-| groups / z-order | `arrange.group`, `arrange.reorder`, `arrange.bringToFront` |
-| native chart slots | `insert.chart` + `chart.data` / `chart.options` |
-| native table slots | `insert.table` + `table.*` |
-| formulas (OMML) | **gap** — no equation command in DeckCraft 0.20.0; render to picture or text |
-| animations (entrance/emphasis/path/exit) | `animation.add` (OOXML path strings accepted) |
-| slide transitions | `transition.set` (gallery: morph, fade, push, wipe, …) |
-| speaker notes | `slide.notes` |
-| narration audio | `insert.audio` + `media.options` (autoplay, acrossSlides, trim, fade) + `transition.timing {after}` |
-| template / master | `design.browseTheme` (.pptx/.potx/.thmx), `design.theme`, `design.colors` |
-| slide number / date | `insert.slideNumber`, `insert.dateTime` |
+Status of the SVG → command converter (`skills/ppt-master/scripts/svg_to_deckcraft/`,
+MVP from task:5932). `done` = emitted today; `gap` = not emitted, see the gap list below.
+
+| SVG / pipeline feature | DeckCraft command | Converter status |
+|---|---|---|
+| `<rect>`, `<circle>`, `<ellipse>`, `<line>`, `<polygon>`, `<polyline>`, `<path>` | `shape.insert` (presets), `shape.freeform` (points) | done; one `shape.freeform` per subpath; `rx`/`ry` → `shape.adjust` (`adj` = rx / short side) |
+| `<text>`, `<tspan>` | `insert.textBox` + `format.*` (size, font, colour, bold, italic, align, transparency) | done; one text box per tspan line (tspan `x`/`y`/`dy`, own font-size/weight/fill), width from `text_measure.measure_text`, `wrap=false`, top = baseline − 0.9 em |
+| `<image>` (data URI or project file) | `insert.picture` (`data` base64) | done |
+| fills: solid, `fill-opacity`, `opacity` | `shape.fill {color, transparency}` | done; inherited from `<g>` and the root `<svg>` |
+| fills: linear/radial gradient | `shape.fill {gradient}` | done (stops, angle for linear); `stop-opacity` and `xlink:href`-inherited stops: gap |
+| stroke, `stroke-dasharray` | `shape.line` | done (dash maps to the nearest preset); `stroke-opacity`: gap |
+| rotation | `shape.rotate {deg}` | done for bare `rotate(deg)`; `rotate(deg cx cy)`, `translate`, `scale` and `<g transform>`: gap |
+| shadows | `shape.effects {shadow}` | done for `feDropShadow` only; every other filter: gap |
+| transparency | `shape.fill` alpha, `format.textTransparency` | done |
+| `clipPath`, `mask`, `<use>`, `<marker>`, `<symbol>` | — | gap (skipped) |
+| `fill="none"` / gradient stroke on `<text>` | — | gap (text takes the default colour) |
+| groups / z-order | `arrange.group`, `arrange.reorder`, `arrange.bringToFront` | later task (document order is kept as authored) |
+| native chart slots | `insert.chart` + `chart.data` / `chart.options` | later task |
+| native table slots | `insert.table` + `table.*` | later task |
+| formulas (OMML) | — | **gap** — no equation command in DeckCraft 0.20.0; render to picture or text |
+| animations (entrance/emphasis/path/exit) | `animation.add` (OOXML path strings accepted) | later task |
+| slide transitions | `transition.set` (gallery: morph, fade, push, wipe, …) | later task |
+| speaker notes | `slide.notes` | later task |
+| narration audio | `insert.audio` + `media.options` (autoplay, acrossSlides, trim, fade) + `transition.timing {after}` | later task |
+| template / master | `design.browseTheme` (.pptx/.potx/.thmx), `design.theme`, `design.colors` | later task |
+| slide number / date | `insert.slideNumber`, `insert.dateTime` | later task |
+
+### Converter surface
+
+- `svg_to_pptx.py PROJECT --backend deckcraft [-s/--source DIR] [-o OUT.pptx]`: `-s`
+  resolves through `svg_to_pptx.pptx_package.discovery.find_svg_files` with
+  `allow_fallback=False` (`output` → `svg_output`, `final` → `svg_final`, or any
+  project-relative directory name). Default is `output`; there is **no** silent
+  `svg_output` → `svg_final` fallback — pass `-s final` explicitly.
+- The intermediate command script is written for debugging to
+  `PROJECT/validation/<output stem>.commands.txt`, never next to the deliverable.
 
 ## Gaps and how they are closed
 
@@ -72,6 +88,18 @@ point (`svg_to_pptx.py` is a thin wrapper). Done in task:5931 as a transitional 
 - **No MP4 export** → PNG frames (`render --all`, transitions via
   `render-transition`) + `ffmpeg` + mixed audio. The PowerPoint native encoder stays
   the fallback for the `pptx` backend.
+- **Path parsing stops on `A`/`S`/`T`** (arcs, smooth curves): points parsed so far are
+  kept. Close when authored pages use them.
+- **Transforms**: `translate`, `scale`, `matrix`, `rotate(deg cx cy)` and transforms on
+  `<g>` are ignored; DeckCraft rotates about the shape centre only (`shape.rotate` has
+  no pivot). Close in the converter by baking the transform into coordinates.
+- **Inline style runs**: a `<tspan>` on the same line as its parent text collapses to
+  that line's first style (no per-run formatting commands emitted yet).
+- **tspan without `x`**: continues the previous line's column, not the glyph cursor.
+- **Paint gaps**: `stroke-opacity`, `stop-opacity`, gradient `xlink:href` inheritance,
+  `fill="none"` on `<text>`, filters other than `feDropShadow`, `clipPath`/`mask`/
+  `<use>`/`<marker>` are not converted. `shape.line` has no transparency field, so
+  `stroke-opacity` needs either a layering trick or a DeckCraft feature request.
 
 ## Verification gate
 
