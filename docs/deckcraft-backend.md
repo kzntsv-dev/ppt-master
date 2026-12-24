@@ -139,7 +139,8 @@ MVP from task:5932). `done` = emitted today; `gap` = not emitted, see the gap li
   re-anchors an unboxed companion onto the matching fallback `<text>` element
   (`_chart_companion_matches`); the converter does not, so such a companion sits in the
   default slot instead of on its authored baseline. A companion with a partial box
-  (some of `x`/`y`/`width`/`height`) warns and takes the default slot.
+  (some of `x`/`y`/`width`/`height`) warns: non-title roles take the default slot, a
+  partial `title` box keeps the chart title (`c:title`).
 - **Companion font size**: only `font_size` / `style.font_size` is read; the
   role-specific keys upstream understands (`title_font_size`, `note_font_size`,
   `caption_font_size`, `subtitle_font_size`) and upstream defaults (title 16 pt,

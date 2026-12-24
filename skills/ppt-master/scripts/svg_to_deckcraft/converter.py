@@ -532,10 +532,11 @@ class _PageConverter:
             # emit chart.data when DeckCraft stops accepting series in insert.chart.
             'series': series,
         })
-        options = self._chart_options(payload, label)
+        bounded_title = self._chart_title_bounded(payload, label)
+        options = self._chart_options(payload, label, bounded_title)
         if options:
             self._add('chart.options', options)
-        self._emit_companions(payload, bounds, label)
+        self._emit_companions(payload, bounds, label, bounded_title)
         return True
 
     def _chart_series(self, label: str, raw: Any) -> list[dict[str, Any]] | None:
@@ -565,12 +566,14 @@ class _PageConverter:
             series.append({'name': item.get('name', ''), 'values': normalized})
         return series
 
-    def _chart_options(self, payload, label: str = '') -> dict[str, Any]:
+    def _chart_options(self, payload, label: str = '', bounded_title: bool | None = None) -> dict[str, Any]:
         options: dict[str, Any] = {'title': None}
         title = payload.get('title')
         if isinstance(title, dict):
             # A titled object with an explicit box is a companion text box upstream, not c:title.
-            title = None if self._chart_title_bounded(payload, label) else title.get('text')
+            if bounded_title is None:
+                bounded_title = self._chart_title_bounded(payload, label)
+            title = None if bounded_title else title.get('text')
         if isinstance(title, str) and title.strip():
             options['title'] = title
         options['legend'] = (
@@ -597,7 +600,8 @@ class _PageConverter:
             self.plan.warnings.append(f'chart {label}: {exc}; title stays the chart title')
             return False
 
-    def _emit_companions(self, payload: dict[str, Any], bounds, label: str) -> None:
+    def _emit_companions(self, payload: dict[str, Any], bounds, label: str,
+                         bounded_title: bool | None = None) -> None:
         """Emit bounded title, subtitle, caption, source and notes as text boxes.
 
         Entries without an explicit box go to upstream's default slot: the title over
@@ -605,8 +609,10 @@ class _PageConverter:
         shortcut: an unboxed companion is not matched back to its fallback <text> like
         upstream `_chart_companion_matches`; upgrade when pages drop the note box.
         """
+        if bounded_title is None:
+            bounded_title = self._chart_title_bounded(payload, label)
         entries = _chart_companion_entries(
-            payload, include_title=self._chart_title_bounded(payload, label), include_subtitle=True,
+            payload, include_title=bounded_title, include_subtitle=True,
         )
         style = payload.get('style') if isinstance(payload.get('style'), dict) else {}
         chart_x, chart_y, chart_width, chart_height = bounds

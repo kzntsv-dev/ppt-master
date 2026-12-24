@@ -203,6 +203,14 @@ class TextLineTests(unittest.TestCase):
         self.assertGreater(box['rect'][2], len(content) * 0.6 * 24.0)
         self.assertIn(('format.align', {'align': 'center'}), plan.commands)
 
+    def test_partial_title_box_warns_once_and_keeps_the_chart_title(self) -> None:
+        payload = {**BASE_CHART, 'title': {'text': 'Target', 'x': 96}}
+        plan = convert_svg(_chart_svg(payload))
+        options = [p for cmd, p in plan.commands if cmd == 'chart.options'][0]
+        self.assertEqual(options['title'], 'Target')
+        self.assertEqual(len(plan.warnings), 1)
+        self.assertIn('title', plan.warnings[0])
+
     def test_end_anchored_bold_text_uses_measured_width(self) -> None:
         content = 'Revenue bridge by segment'
         plan = convert_svg(_page(
