@@ -35,6 +35,7 @@ _SCRIPTS_DIR = Path(__file__).resolve().parents[1]
 if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
+from svg_to_pptx.drawingml.utils import parse_font_family  # noqa: E402
 from text_measure import measure_text  # noqa: E402
 
 SLIDE_WIDTH = 960.0
@@ -495,7 +496,8 @@ class _PageConverter:
         size = _num(props.get('font-size'), 16.0)
         size_pt = round(size * self.scale, 2)
         anchor = props.get('text-anchor', 'start')
-        family = (props.get('font-family') or '').split(',')[0].strip().strip('"\'')
+        faces = parse_font_family(props.get('font-family') or '')
+        family = faces['latin']
         weight = (props.get('font-weight') or '').strip().lower()
         bold = weight in ('bold', 'bolder') or (weight.isdigit() and int(weight) >= 600)
         # SVG text never wraps, so the box is the measured advance: DeckCraft shrinks
@@ -517,8 +519,7 @@ class _PageConverter:
         self._add('format.margins', {'left': 0, 'top': 0, 'right': 0, 'bottom': 0})
         self._add('format.wrap', {'on': False})
         self._add('format.size', {'size': size_pt})
-        if family:
-            self._add('format.font', {'family': family})
+        self._add('format.font', {'family': family, 'eastAsia': faces['ea']})
         color = _color(props.get('fill'))
         if color:
             self._add('format.color', {'color': color})

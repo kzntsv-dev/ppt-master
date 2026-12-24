@@ -100,6 +100,15 @@ MVP from task:5932). `done` = emitted today; `gap` = not emitted, see the gap li
   `fill="none"` on `<text>`, filters other than `feDropShadow`, `clipPath`/`mask`/
   `<use>`/`<marker>` are not converted. `shape.line` has no transparency field, so
   `stroke-opacity` needs either a layering trick or a DeckCraft feature request.
+- **Multi-subpath paths**: each subpath becomes its own `shape.freeform`, so an
+  `evenodd` donut (outer + inner ring) fills solid; `fill-rule` is not carried over.
+- **Elliptical corners**: `roundRect` carries a single adjustment value, so `rx != ry`
+  collapses to one radius.
+- **Nested `<tspan>` with `dy`** is flattened into its parent line; sibling `<tspan>`s
+  on the same baseline merge into one text box (style of the first one).
+- **CJK typeface**: `format.font` carries `family` (latin) plus `eastAsia`, both derived
+  by `parse_font_family` from the SVG `font-family` stack; text is measured on the
+  latin face.
 
 ## Verification gate
 

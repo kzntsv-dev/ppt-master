@@ -80,7 +80,7 @@ class ConverterParserTests(unittest.TestCase):
     def test_text_becomes_textbox_with_format_commands(self) -> None:
         self.assertEqual(self._payloads('insert.textBox')[0]['text'], 'Hello World')
         self.assertIn(('format.size', {'size': 30.0}), self.commands)
-        self.assertIn(('format.font', {'family': 'Inter'}), self.commands)
+        self.assertIn(('format.font', {'family': 'Inter', 'eastAsia': 'Microsoft YaHei'}), self.commands)
         self.assertIn(('format.color', {'color': '#FFFFFF'}), self.commands)
         self.assertIn(('format.bold', {'on': True}), self.commands)
         self.assertIn(('format.align', {'align': 'center'}), self.commands)
@@ -236,7 +236,7 @@ class TextLineTests(unittest.TestCase):
         )
         self.assertIn(('shape.fill', {'color': '#00AA00', 'transparency': 0.5}), plan.commands)
         self.assertIn(('format.size', {'size': 24.0}), plan.commands)
-        self.assertIn(('format.font', {'family': 'Georgia'}), plan.commands)
+        self.assertIn(('format.font', {'family': 'Georgia', 'eastAsia': 'SimSun'}), plan.commands)
         self.assertIn(('format.color', {'color': '#00AA00'}), plan.commands)
         self.assertIn(('format.textTransparency', {'value': 0.5}), plan.commands)
 
@@ -321,6 +321,19 @@ class PrimitiveCoverageTests(unittest.TestCase):
         self.assertTrue(done.wait(3.0), '_flatten_path did not terminate on stray tokens')
         freeforms = [payload for cmd, payload in box[0].commands if cmd == 'shape.freeform']
         self.assertEqual(freeforms, [{'points': [[0.0, 0.0], [7.5, 0.0]], 'closed': True}])
+
+
+class FontStackTests(unittest.TestCase):
+    def test_font_stack_fills_latin_and_east_asian_typefaces(self) -> None:
+        page = _page(
+            '<text x="10" y="40" font-family="Arial, \'Microsoft YaHei\', sans-serif" '
+            'font-size="20" fill="#000000">\u6587\u5b57</text>'
+        )
+        plan = convert_svg(page)
+        self.assertIn(
+            ('format.font', {'family': 'Arial', 'eastAsia': 'Microsoft YaHei'}),
+            plan.commands,
+        )
 
 
 class CommandFileTests(unittest.TestCase):
