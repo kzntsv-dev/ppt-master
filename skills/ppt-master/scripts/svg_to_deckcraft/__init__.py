@@ -95,10 +95,16 @@ def export_deckcraft(project_path: Path, options: Any) -> int:
     # Diagnostics stay in the project's validation/ tree, not next to the deliverable.
     command_file = project_path / 'validation' / f'{pptx_path.stem}.commands.txt'
     command_file.parent.mkdir(parents=True, exist_ok=True)
+    warnings: list[str] = []
     try:
-        command_file.write_text(command_file_text(pages), encoding='utf-8')
+        command_file.write_text(command_file_text(pages, warnings), encoding='utf-8')
     except (OSError, ValueError) as exc:
         raise DeckcraftBackendError(f'DeckCraft backend: cannot convert SVG pages: {exc}') from exc
+    warning_file = command_file.with_name(f'{pptx_path.stem}.warnings.txt')
+    if warnings:
+        warning_file.write_text('\n'.join(warnings) + '\n', encoding='utf-8')
+    elif warning_file.exists():
+        warning_file.unlink()
     result = subprocess.run(
         [
             cli, 'run', '--cmd-file', str(command_file.resolve()),

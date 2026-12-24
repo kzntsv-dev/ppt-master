@@ -7,6 +7,7 @@ import base64
 import io
 import json
 import math
+import re
 import subprocess
 import sys
 import tempfile
@@ -362,6 +363,18 @@ class CommandFileTests(unittest.TestCase):
             lines = command_file_text([page]).splitlines()
         self.assertEqual(json.loads(lines[0].split('=', 1)[1]), {'blank': True, 'size': [960.0, 600.0]})
 
+    def test_command_file_collects_page_warnings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            page = Path(tmp) / 'p01.svg'
+            page.write_text(TREEMAP_SVG, encoding='utf-8')
+            warnings: list[str] = []
+            err = io.StringIO()
+            with redirect_stderr(err):
+                command_file_text([page], warnings)
+        self.assertEqual(len(warnings), 1)
+        self.assertTrue(warnings[0].startswith('p01.svg: '))
+        self.assertIn('treemap', warnings[0])
+
 
 class SourceResolutionTests(unittest.TestCase):
     def test_source_aliases_resolve_project_relative_directories(self) -> None:
@@ -391,6 +404,21 @@ class SourceResolutionTests(unittest.TestCase):
 
 
 class ExportDeckcraftTests(unittest.TestCase):
+    @unittest.skipUnless(find_deckcraft_cli(), 'deckcraft-cli not found in PATH')
+    def test_fallback_page_writes_a_warnings_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp) / 'demo'
+            svg_dir = project / 'svg_output'
+            svg_dir.mkdir(parents=True)
+            (svg_dir / 'p01.svg').write_text(TREEMAP_SVG, encoding='utf-8')
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rc = export_deckcraft(project, SimpleNamespace(output=None, source=None))
+            self.assertEqual(rc, 0, err.getvalue())
+            warning_file = project / 'validation' / 'demo_DECKCRAFT.warnings.txt'
+            self.assertTrue(warning_file.is_file(), err.getvalue())
+            self.assertIn('treemap', warning_file.read_text(encoding='utf-8'))
+
     def test_missing_svg_pages_returns_error(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             project = Path(tmp) / 'demo'
@@ -503,6 +531,28 @@ TREEMAP_SVG = _page(
 )
 
 
+BASE_CHART = {
+    'x': 96, 'y': 246, 'width': 724, 'height': 336, 'type': 'column', 'grouping': 'clustered',
+    'categories': ['2021', '2022'], 'series': [{'name': 'A', 'values': [1, 2]}],
+}
+
+
+def _chart_svg(payload: dict) -> str:
+    return _page(
+        '<g id="c1" data-pptx-replace-with="chart" data-pptx-bounds="96 246 724 336">'
+        f'<metadata type="application/json">{json.dumps(payload)}</metadata>'
+        '<g id="c1-fallback"><rect x="96" y="246" width="724" height="336" fill="#9FB6CE"/></g></g>'
+    )
+
+
+def _table_svg(payload: dict) -> str:
+    return _page(
+        '<g id="t1" data-pptx-replace-with="table">'
+        f'<metadata type="application/json">{json.dumps(payload)}</metadata>'
+        '<g id="t1-fallback"><rect x="96" y="96" width="400" height="200" fill="#004EA1"/></g></g>'
+    )
+
+
 class NativeObjectTests(unittest.TestCase):
     def test_chart_group_becomes_insert_chart_with_points_rect(self) -> None:
         plan = convert_svg(CHART_SVG)
@@ -554,6 +604,206 @@ class NativeObjectTests(unittest.TestCase):
         self.assertIn({'from': [0, 0], 'to': [0, 1]}, merges)
         self.assertIn({'from': [1, 1], 'to': [2, 1]}, merges)
 
+    def test_cell_formatting_is_scoped_by_a_cell_selection(self) -> None:
+        plan = convert_svg(_table_svg({
+            'schema': 'ppt-master.semantic-table.v2', 'x': 96, 'y': 242, 'width': 1112, 'height': 388,
+            'header_rows': 1,
+            'columns': ['H1', {'text': 'H2', 'bold': True, 'color': '#FF0000', 'font_size': 24}],
+            'rows': [['a', 'b']],
+            'style': {'font_family': 'Arial', 'font_size': 18},
+        }))
+        selected = None
+        for name, payload in plan.commands:
+            if name in ('insert.table', 'text.set', 'table.selectCells'):
+                selected = (name, payload)
+            elif name.startswith('format.'):
+                # DeckCraft formats the current selection or, without one, every cell written.
+                self.assertIsNotNone(selected)
+                self.assertEqual(
+                    selected[0], 'table.selectCells',
+                    f'{name} {payload} would leak to the whole table',
+                )
+        self.assertIn(('table.selectCells', {'from': [0, 1], 'to': [0, 1]}), plan.commands)
+        self.assertIn(('format.color', {'color': '#FF0000'}), plan.commands)
+        self.assertIn(('format.bold', {'on': True}), plan.commands)
+
+    def test_table_merge_out_of_grid_keeps_fallback_and_warns(self) -> None:
+        plan = convert_svg(_table_svg({
+            'schema': 'ppt-master.semantic-table.v2', 'x': 96, 'y': 96, 'width': 400, 'height': 200,
+            'columns': [{'text': 'Head', 'col_span': 3}], 'rows': [['a', 'b']],
+        }))
+        self.assertEqual([cmd for cmd, _ in plan.commands if cmd == 'insert.table'], [])
+        self.assertIn('shape.insert', [cmd for cmd, _ in plan.commands])
+        self.assertEqual(len(plan.warnings), 1)
+        self.assertIn('merge', plan.warnings[0])
+        self.assertIn('fallback', plan.warnings[0])
+
+    def test_table_merge_overlap_keeps_fallback_and_warns(self) -> None:
+        plan = convert_svg(_table_svg({
+            'schema': 'ppt-master.semantic-table.v2', 'x': 96, 'y': 96, 'width': 400, 'height': 200,
+            'columns': ['H1', 'H2'],
+            'rows': [
+                [{'text': 'a', 'col_span': 2, 'row_span': 2}, {'text': 'b', 'row_span': 2}],
+                ['c', 'd'],
+            ],
+        }))
+        self.assertEqual([cmd for cmd, _ in plan.commands if cmd == 'insert.table'], [])
+        self.assertIn('shape.insert', [cmd for cmd, _ in plan.commands])
+        self.assertEqual(len(plan.warnings), 1)
+        self.assertIn('overlaps', plan.warnings[0])
+
+    def test_conflicting_metadata_kind_keeps_fallback_and_warns(self) -> None:
+        plan = convert_svg(_page(
+            '<g id="t1" data-pptx-replace-with="table">'
+            '<metadata type="application/json" data-pptx-kind="chart">'
+            '{"schema":"ppt-master.semantic-table.v2","x":96,"y":96,"width":400,"height":200,'
+            '"columns":["H1"],"rows":[["a"]]}</metadata>'
+            '<g id="t1-fallback"><rect x="96" y="96" width="400" height="200" fill="#004EA1"/></g></g>'
+        ))
+        self.assertEqual([cmd for cmd, _ in plan.commands if cmd == 'insert.table'], [])
+        self.assertIn('shape.insert', [cmd for cmd, _ in plan.commands])
+        self.assertEqual(len(plan.warnings), 1)
+        self.assertIn('fallback', plan.warnings[0])
+
+    def test_bounds_come_from_marker_attributes_when_payload_omits_them(self) -> None:
+        payload = {key: value for key, value in BASE_CHART.items()
+                   if key not in ('x', 'y', 'width', 'height')}
+        plan = convert_svg(_page(
+            '<g id="c1" data-pptx-replace-with="chart" data-pptx-x="96" data-pptx-y="246" '
+            'data-pptx-width="724" data-pptx-height="336">'
+            f'<metadata type="application/json">{json.dumps(payload)}</metadata>'
+            '<rect x="96" y="246" width="724" height="336" fill="#9FB6CE"/></g>'
+        ))
+        chart = [payload for cmd, payload in plan.commands if cmd == 'insert.chart'][0]
+        self.assertEqual(chart['rect'], [72.0, 184.5, 543.0, 252.0])
+
+    def test_bounds_are_inferred_from_the_fallback_geometry(self) -> None:
+        payload = {key: value for key, value in BASE_CHART.items()
+                   if key not in ('x', 'y', 'width', 'height')}
+        plan = convert_svg(_page(
+            '<g id="c1" data-pptx-replace-with="chart">'
+            f'<metadata type="application/json">{json.dumps(payload)}</metadata>'
+            '<rect x="96" y="246" width="724" height="336" fill="#9FB6CE"/></g>'
+        ))
+        chart = [payload for cmd, payload in plan.commands if cmd == 'insert.chart'][0]
+        self.assertEqual(chart['rect'], [72.0, 184.5, 543.0, 252.0])
+
+    def test_string_series_values_are_coerced_to_numbers(self) -> None:
+        payload = {**BASE_CHART, 'series': [{'name': 'A', 'values': ['1', '2.5', 3]}]}
+        plan = convert_svg(_chart_svg(payload))
+        chart = [payload for cmd, payload in plan.commands if cmd == 'insert.chart'][0]
+        self.assertEqual(chart['series'], [{'name': 'A', 'values': [1, 2.5, 3]}])
+        self.assertEqual(plan.warnings, [])
+
+    def test_non_numeric_series_value_keeps_fallback_and_warns(self) -> None:
+        payload = {**BASE_CHART, 'series': [{'name': 'A', 'values': [1, 'n/a']}]}
+        plan = convert_svg(_chart_svg(payload))
+        self.assertEqual([cmd for cmd, _ in plan.commands if cmd == 'insert.chart'], [])
+        self.assertIn('shape.insert', [cmd for cmd, _ in plan.commands])
+        self.assertEqual(len(plan.warnings), 1)
+        self.assertIn('numeric', plan.warnings[0])
+
+    def test_garbage_series_keeps_fallback_and_warns(self) -> None:
+        payload = {**BASE_CHART, 'series': ['A', 1]}
+        plan = convert_svg(_chart_svg(payload))
+        self.assertEqual([cmd for cmd, _ in plan.commands if cmd == 'insert.chart'], [])
+        self.assertEqual(len(plan.warnings), 1)
+        self.assertIn('series', plan.warnings[0])
+        self.assertIn('fallback', plan.warnings[0])
+
+    def test_chart_type_and_grouping_aliases_normalize_like_upstream(self) -> None:
+        cases = [
+            ({'type': 'column', 'stacked': True}, 'stackedColumn'),
+            ({'type': 'columnStacked'}, 'stackedColumn'),
+            ({'type': 'Column', 'grouping': 'STACKED'}, 'stackedColumn'),
+            ({'chart_type': 'bar', 'chart_grouping': 'stacked'}, 'stackedBar'),
+            ({'type': 'donut'}, 'doughnut'),
+            ({'type': 'line', 'grouping': 'stacked'}, None),
+        ]
+        for extra, expected in cases:
+            with self.subTest(extra=extra):
+                payload = {key: value for key, value in BASE_CHART.items()
+                           if key not in ('type', 'grouping')}
+                payload.update(extra)
+                plan = convert_svg(_chart_svg(payload))
+                charts = [payload for cmd, payload in plan.commands if cmd == 'insert.chart']
+                if expected is None:
+                    self.assertEqual(charts, [])
+                    self.assertTrue(any('fallback' in warning for warning in plan.warnings))
+                else:
+                    self.assertEqual(charts[0]['type'], expected)
+
+    def test_bounded_title_becomes_a_companion_textbox(self) -> None:
+        payload = {
+            **BASE_CHART, 'style': {'font_family': 'Arial', 'font_size': 18},
+            'title': {'text': 'Target', 'x': 96, 'y': 200, 'width': 300, 'height': 30},
+        }
+        plan = convert_svg(_chart_svg(payload))
+        options = [payload for cmd, payload in plan.commands if cmd == 'chart.options'][0]
+        self.assertIsNone(options['title'])
+        box = [p for cmd, p in plan.commands if cmd == 'insert.textBox' and p['text'] == 'Target'][0]
+        width = measure_text('Target', size=13.5, family='Arial', weight='bold', include_headroom=False)
+        self.assertAlmostEqual(box['rect'][0], round(72.0 + (225.0 - width) / 2, 2), places=1)
+        self.assertEqual(box['rect'][1], 150.0)
+        self.assertIn(('format.bold', {'on': True}), plan.commands)
+        self.assertIn(('format.align', {'align': 'center'}), plan.commands)
+
+    def test_companion_texts_become_textboxes(self) -> None:
+        payload = {
+            **BASE_CHART, 'caption': 'Figure 1', 'source': {'text': 'Source: model'},
+            'notes': [
+                {'text': 'explicit', 'x': 162, 'y': 292, 'width': 90, 'height': 24, 'align': 'l'},
+                {'text': 'unboxed note'},
+            ],
+        }
+        plan = convert_svg(_chart_svg(payload))
+        boxes = {payload['text']: payload['rect'] for cmd, payload in plan.commands
+                 if cmd == 'insert.textBox'}
+        self.assertEqual(boxes['Figure 1'], [72.0, 439.5, 543.0, 12.0])
+        self.assertEqual(boxes['Source: model'], [72.0, 453.0, 543.0, 12.0])
+        self.assertEqual(boxes['explicit'], [121.5, 219.0, 67.5, 18.0])
+        self.assertEqual(boxes['unboxed note'], [72.0, 480.0, 543.0, 12.0])
+
+    def test_centred_note_is_centred_in_its_box(self) -> None:
+        payload = {
+            **BASE_CHART, 'style': {'font_family': 'Arial'},
+            'notes': [{'text': '91.79%', 'x': 162, 'y': 292, 'width': 90, 'height': 24,
+                       'font_size': 18, 'bold': True, 'align': 'ctr', 'color': '#4A5568'}],
+        }
+        plan = convert_svg(_chart_svg(payload))
+        box = [payload for cmd, payload in plan.commands if cmd == 'insert.textBox'][0]
+        width = measure_text('91.79%', size=13.5, family='Arial', weight='bold', include_headroom=False)
+        self.assertAlmostEqual(box['rect'][0], round(162 * 0.75 + (90 * 0.75 - width) / 2, 2), places=1)
+        self.assertIn(('format.align', {'align': 'center'}), plan.commands)
+
+    @unittest.skipUnless(find_deckcraft_cli(), 'deckcraft-cli not found in PATH')
+    def test_exported_pptx_keeps_per_cell_table_styles(self) -> None:
+        svg = _table_svg({
+            'schema': 'ppt-master.semantic-table.v2', 'x': 96, 'y': 242, 'width': 1112, 'height': 388,
+            'header_rows': 1, 'columns': ['H1', {'text': 'H2', 'bold': True, 'color': '#FF0000'}],
+            'rows': [['a', 'b']],
+            'style': {'font_family': 'Arial', 'font_size': 18},
+        })
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp) / 'styled'
+            svg_dir = project / 'svg_output'
+            svg_dir.mkdir(parents=True)
+            (svg_dir / 'p01.svg').write_text(svg, encoding='utf-8')
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rc = export_deckcraft(project, SimpleNamespace(output=None, source=None))
+            self.assertEqual(rc, 0, err.getvalue())
+            with zipfile.ZipFile(project / 'exports' / 'styled_DECKCRAFT.pptx') as archive:
+                slide = archive.read('ppt/slides/slide1.xml').decode('utf-8')
+        cells = re.findall(r'<a:tc>(.*?)</a:tc>', slide, re.S)
+        self.assertEqual(len(cells), 4)
+        self.assertNotIn('b="1"', cells[0])
+        self.assertNotIn('FF0000', cells[0])
+        self.assertIn('b="1"', cells[1])
+        self.assertIn('FF0000', cells[1])
+        self.assertNotIn('b="1"', cells[2])
+        self.assertNotIn('b="1"', cells[3])
+
     def test_unsupported_chart_type_keeps_fallback_shapes_and_warns(self) -> None:
         plan = convert_svg(TREEMAP_SVG)
         self.assertEqual([cmd for cmd, _ in plan.commands if cmd == 'insert.chart'], [])
@@ -588,6 +838,11 @@ class NativeObjectTests(unittest.TestCase):
                 self.assertIn(f'<c:v>{value}</c:v>', chart)
         for category in metadata['categories']:
             self.assertIn(f'<c:v>{category}</c:v>', chart)
+        # A centred companion note must stay centred on its authored box after export.
+        sp = next(sp for sp in re.findall(r'<p:sp>.*?</p:sp>', slide, re.S) if '91.79%' in sp)
+        off = re.search(r'<a:off x="(-?\d+)" y="(-?\d+)"/>', sp)
+        width = measure_text('91.79%', size=13.5, family='Arial', weight='bold', include_headroom=False)
+        self.assertAlmostEqual(int(off.group(1)) / 12700, 162 * 0.75 + (90 * 0.75 - width) / 2, delta=1.0)
 
 
 if __name__ == '__main__':

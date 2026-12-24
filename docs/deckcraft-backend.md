@@ -60,8 +60,8 @@ MVP from task:5932). `done` = emitted today; `gap` = not emitted, see the gap li
 | `clipPath`, `mask`, `<use>`, `<marker>`, `<symbol>` | — | gap (skipped) |
 | `fill="none"` / gradient stroke on `<text>` | — | gap (text takes the default colour) |
 | groups / z-order | `arrange.group`, `arrange.reorder`, `arrange.bringToFront` | later task (document order is kept as authored) |
-| native chart slots | `insert.chart` + `chart.options` (title, legend, dataLabels, gridlines, textColor) + companion `insert.textBox` for metadata `notes` | done for `column`/`bar` (clustered, stacked), `area` (standard, stacked), `line` (standard), `pie`, `doughnut`, `radar`; data goes in `insert.chart` itself (`chart.data` not repeated); other types/groupings: **gap** — warning, fallback shapes kept |
-| native table slots | `insert.table` + `table.options` (header row, banding) + `table.borders` + `table.columnWidth`/`table.rowHeight` (from `column_widths`/`row_heights`) + `table.merge` (`row_span`/`col_span`) + `text.set {cell}` with `format.*` per cell | done for `ppt-master.semantic-table.v2` (defaults/cell styles expanded by `semantic_table.expand_semantic_table_payload`); table-wide colour/padding style fields: gap |
+| native chart slots | `insert.chart` + `chart.options` (title, legend, dataLabels, gridlines, textColor) + companion `insert.textBox` for the bounded `title`, `subtitle`, `caption`, `source` and `note`/`notes`/`footnote` entries | done for `column`/`bar` (clustered, stacked), `area` (standard, stacked), `line` (standard), `pie`, `doughnut`, `radar`; the type and grouping are normalized by upstream `_chart_kind`/`_chart_grouping` (aliases `columnStacked`, `donut`, case, `chart_grouping`, `{"type":"column","stacked":true}`); series values are coerced to numbers with upstream `_chart_point_value`, and a non-numeric value or a malformed `series` keeps the fallback with a warning; data goes in `insert.chart` itself (`chart.data` not repeated); other types/groupings: **gap** — warning, fallback shapes kept |
+| native table slots | `insert.table` + `table.options` (header row, banding) + `table.borders` + `table.columnWidth`/`table.rowHeight` (from `column_widths`/`row_heights`) + `table.merge` (`row_span`/`col_span`) + `text.set {cell}` with `table.selectCells` + `format.*` per cell | done for `ppt-master.semantic-table.v2` (defaults/cell styles expanded by `semantic_table.expand_semantic_table_payload`); formatting is scoped by `table.selectCells` — DeckCraft applies `format.*` to the current selection or, without one, to every written cell; invalid `table.merge` (out-of-grid, overlapping) keeps the fallback with a warning; table-wide colour/padding style fields: gap |
 | formulas (OMML) | — | **gap** — no equation command in DeckCraft 0.20.0; render to picture or text |
 | animations (entrance/emphasis/path/exit) | `animation.add` (OOXML path strings accepted) | later task |
 | slide transitions | `transition.set` (gallery: morph, fade, push, wipe, …) | later task |
@@ -79,6 +79,13 @@ MVP from task:5932). `done` = emitted today; `gap` = not emitted, see the gap li
   `svg_output` → `svg_final` fallback — pass `-s final` explicitly.
 - The intermediate command script is written for debugging to
   `PROJECT/validation/<output stem>.commands.txt`, never next to the deliverable.
+- Converter warnings (a page whose native chart/table fell back to its SVG shapes) go
+  to stderr and to `PROJECT/validation/<output stem>.warnings.txt`; the file is
+  rewritten per export and removed when the export has no warnings.
+- Native object bounds come from the payload `x`/`y`/`width`/`height`, then the marker
+  attributes `data-pptx-x`/`-y`/`-width`/`-height`, then `data-pptx-bounds`, then
+  upstream `_inferred_bounds` over the visible fallback geometry — the same order
+  upstream `_resolved_bounds` uses.
 
 ## Gaps and how they are closed
 
@@ -125,11 +132,29 @@ MVP from task:5932). `done` = emitted today; `gap` = not emitted, see the gap li
   `line_style`/`marker_size`, `point_colors`, `style.chart_area_fill`/`plot_area_fill`,
   and the axis/legend/title font sizes. `data_labels` maps to the single boolean
   `dataLabels`, not to per-point labels, positions or number formats.
+- **Chart companion placement**: a companion (`title` with a box, `subtitle`, `caption`,
+  `source`, `note`/`notes`/`footnote`) with an explicit `x`/`y`/`width`/`height` box
+  keeps that box; one without a box is placed in upstream's default slot (the title over
+  the chart frame, the rest below it, 18 px apart, one `width` honoured). Upstream also
+  re-anchors an unboxed companion onto the matching fallback `<text>` element
+  (`_chart_companion_matches`); the converter does not, so such a companion sits in the
+  default slot instead of on its authored baseline. A companion with a partial box
+  (some of `x`/`y`/`width`/`height`) warns and takes the default slot.
 - **Table style fields not mapped**: `header_fill`/`header_text`, `body_fill`/`body_text`/
-  `band_fill`, `padding`, `valign` at table level (only per-cell `valign`), per-side
-  `borders`, `lang`, `table_style_id`. DeckCraft's own table style (its first-row look
-  and borders) shows instead, so a fallback table drawn with a coloured header band
-  differs visually.
+  `band_fill`, `padding`, per-side `borders`, `lang`, `table_style_id`. `valign` is
+  mapped: a cell's own `valign`, else the table-level `style.valign`, becomes the
+  `anchor` of `table.cellAlign`. DeckCraft's own table style (its first-row look and
+  borders) shows instead, so a fallback table drawn with a coloured header band differs
+  visually.
+- **Table cell text is plain**: a cell's `paragraphs`/`runs` are flattened to one
+  `text.set` string (newline-joined), so per-run bold/colour/size inside a cell are lost;
+  `align: "just"` is not in the alignment map (cell and text alignment map
+  `l`/`ctr`/`c`/`r` only), and upstream's default centring of the header row is not
+  reproduced — DeckCraft's own table default applies unless a cell sets `align`.
+- **Charts carry data cache only**: `insert.chart` writes the series into the chart
+  parts' `numCache`/`strCache`; the exported `.pptx` has no `ppt/embeddings/*.xlsx`
+  workbook, so PowerPoint's "Edit Data" is unavailable for a DeckCraft-exported chart.
+  Limitation of DeckCraft 0.20.0, not of the converter.
 - **Hidden markers**: upstream's `visible_active_native_markers` skips markers under
   `display:none` or an empty clip; the converter walks the SVG tree as drawn and does
   not check visibility, so a hidden marker would still become a native object. No
