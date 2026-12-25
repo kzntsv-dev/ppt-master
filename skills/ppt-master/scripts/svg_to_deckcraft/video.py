@@ -110,14 +110,18 @@ def filter_graph_text(slides: list[VideoSlide], fps: int = FPS) -> str:
     chains = [f'[0:v]fps={fps},format=yuv420p[v]']
     labels: list[str] = []
     start_ms = 0
+    audio_count = 0
     for index, slide in enumerate(slides):
         if slide.audio is not None:
             labels.append(f'[a{index}]')
+            # Inputs are only the narrated slides, so the input index counts audio, not
+            # slides: a partially narrated deck would otherwise point past the inputs.
             chains.append(
-                f'[{1 + index}:a]atrim=duration={slide.milliseconds / 1000:.3f},'
+                f'[{1 + audio_count}:a]atrim=duration={slide.milliseconds / 1000:.3f},'
                 f'aresample=48000,aformat=channel_layouts=stereo,'
                 f'adelay={start_ms}:all=1[a{index}]',
             )
+            audio_count += 1
         start_ms += slide.milliseconds
     if labels:
         # apad + `-t` keep the audio stream as long as the video on a quiet tail.

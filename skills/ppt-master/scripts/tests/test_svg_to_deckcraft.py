@@ -1909,7 +1909,7 @@ class VideoCommandTests(unittest.TestCase):
             '[0:v]fps=30,format=yuv420p[v];'
             '[1:a]atrim=duration=1.900,aresample=48000,aformat=channel_layouts=stereo,'
             'adelay=0:all=1[a0];'
-            '[3:a]atrim=duration=1.000,aresample=48000,aformat=channel_layouts=stereo,'
+            '[2:a]atrim=duration=1.000,aresample=48000,aformat=channel_layouts=stereo,'
             'adelay=4400:all=1[a2];'
             '[a0][a2]amix=inputs=2:normalize=0,apad[a]'
         ))
@@ -2001,6 +2001,29 @@ class ExportVideoTests(unittest.TestCase):
         self.assertEqual([stream['codec_type'] for stream in info['streams']], ['video'])
         self.assertAlmostEqual(float(info['format']['duration']), 4.0, delta=0.15)
 
+
+    @unittest.skipUnless(HAS_VIDEO_TOOLS, 'deckcraft-cli, ffmpeg or ffprobe not found in PATH')
+    def test_partially_narrated_deck_video_uses_compact_audio_inputs(self) -> None:
+        from svg_to_pptx.pptx_package.cli import main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            project, _ = _narration_project(
+                tmp, ('p01.svg', 'p02.svg'), {'p02.wav': _wav_bytes(1.0)},
+            )
+            out = Path(tmp) / 'demo.mp4'
+            err = io.StringIO()
+            with redirect_stderr(err), redirect_stdout(io.StringIO()):
+                rc = main([
+                    str(project), '--backend', 'deckcraft',
+                    '--narration-audio-dir', 'audio', '--use-narration-timings',
+                    '--auto-advance', '2.0', '--deckcraft-video', str(out),
+                ])
+            self.assertEqual(rc, 0, err.getvalue())
+            info = _ffprobe(out)
+        streams = {stream['codec_type']: stream for stream in info['streams']}
+        self.assertEqual(sorted(streams), ['audio', 'video'])
+        # p01 holds --auto-advance 2.0 s; p02 holds 0.4 + 1.0 + 0.5 = 1.9 s.
+        self.assertAlmostEqual(float(info['format']['duration']), 3.9, delta=0.2)
 
 class VideoErrorTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which('ffmpeg'), 'ffmpeg not found in PATH')
