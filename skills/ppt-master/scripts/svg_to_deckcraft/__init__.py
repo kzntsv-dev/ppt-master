@@ -123,6 +123,22 @@ def export_deckcraft(project_path: Path, options: Any) -> int:
         script = build_script(pages, warnings, motion, narration)
     except (OSError, ValueError) as exc:
         raise DeckcraftBackendError(f'DeckCraft backend: cannot convert SVG pages: {exc}') from exc
+    if narration.recorded:
+        # Upstream exits 1 too: recorded narration cannot wait for a presenter click.
+        on_click = [
+            name for _index, name, rows in script.animations
+            if any(row.payload.get('start') == 'onClick' for row in rows)
+        ]
+        if on_click:
+            print(
+                'Error: DeckCraft backend: --recorded-narration cannot be used with '
+                'on-click object animations; use after-previous / with-previous for '
+                'authored animation rows.',
+                file=sys.stderr,
+            )
+            for name in on_click[:20]:
+                print(f'  on-click trigger: {name}', file=sys.stderr)
+            return 1
     command_file.write_text(script.render(), encoding='utf-8')
     if script.animations:
         # Object animations target DeckCraft shape ids, which only exist once the

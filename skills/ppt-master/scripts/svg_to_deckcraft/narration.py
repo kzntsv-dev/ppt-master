@@ -62,6 +62,7 @@ class NarrationSettings:
 
     files: dict[str, Path] = field(default_factory=dict)
     timings: bool = False
+    recorded: bool = False
     start_floor: float = DEFAULT_NARRATION_START_FLOOR
     padding: float = 0.5
     warnings: list[str] = field(default_factory=list)
@@ -101,6 +102,7 @@ def resolve_narration(project_path: Path, options: Any, pages: list[Path]) -> Na
         return getattr(options, name, None)
 
     recorded = bool(option('recorded_narration'))
+    settings.recorded = recorded
     settings.timings = recorded or bool(option('use_narration_timings'))
     settings.start_floor = _seconds(
         option('narration_start_floor'), DEFAULT_NARRATION_START_FLOOR,
@@ -130,12 +132,24 @@ def resolve_narration(project_path: Path, options: Any, pages: list[Path]) -> Na
             f'Matched {len(settings.files)}/{len(pages)} slide(s). '
             f'Missing audio for: {", ".join(missing[:20])}',
         )
+    if recorded:
+        unreadable = [
+            f'{page.stem}: {settings.files[page.stem]}'
+            for page in pages
+            if audio_duration(settings.files[page.stem]) is None
+        ]
+        if unreadable:
+            # Upstream: `Recorded narration requires readable audio durations` -> exit 1.
+            raise ValueError(
+                'Recorded narration requires readable audio durations (replace the listed '
+                f'audio files): {"; ".join(unreadable[:20])}',
+            )
     if not recorded and missing:
         warnings.append(
             f'Narration audio matched {len(settings.files)}/{len(pages)} slide(s); '
             'unmatched slides export without audio',
         )
-    if settings.timings and settings.files:
+    if settings.timings and settings.files and settings.start_floor > 0:
         # DeckCraft 0.20.0 has no start delay for autoplay media (`media.options`
         # only trims and fades), so the floor silence is not in the audio track:
         # the page just advances that much later.
@@ -166,15 +180,18 @@ def _wav_duration(data: bytes) -> float | None:
 
 
 def _mp3_duration(data: bytes) -> float | None:
-    # Sums MPEG frame durations; a leading Xing/Info frame is counted, so a real
-    # mp3 reads up to a couple of frames (tens of ms) longer than ffprobe.
+    # Sums MPEG frame durations; a leading Xing/Info frame is counted, so an ffmpeg
+    # mp3 reads ~3 frames (~70 ms) longer than ffprobe.
+    end = len(data)
+    if end >= 128 and data[end - 128:end - 125] == b'TAG':
+        end -= 128  # the ID3v1 footer is no audio and can hold a false sync
     offset = 0
     if data[:3] == b'ID3' and len(data) >= 10:
         size = data[6:10]
         offset = 10 + (size[0] << 21 | size[1] << 14 | size[2] << 7 | size[3])
     seconds = 0.0
     frames = 0
-    while offset + 4 <= len(data):
+    while offset + 4 <= end:
         b1, b2 = data[offset + 1], data[offset + 2]
         if data[offset] != 0xFF or b1 & 0xE0 != 0xE0:
             offset += 1
@@ -216,15 +233,17 @@ def _iso_boxes(data: bytes, start: int, end: int):
 
 def _m4a_duration(data: bytes) -> float | None:
     """Duration from the `moov/mvhd` timescale and duration fields."""
+    if data[4:8] != b'ftyp':
+        return None
     for kind, body, end in _iso_boxes(data, 0, len(data)):
         if kind != b'moov':
             continue
-        for child, child_body, _ in _iso_boxes(data, body, end):
-            if child != b'mvhd':
+        for child, child_body, child_end in _iso_boxes(data, body, end):
+            if child != b'mvhd' or child_body >= child_end:
                 continue
-            if data[child_body] == 1 and child_body + 32 <= len(data):
+            if data[child_body] == 1 and child_body + 32 <= child_end:
                 timescale, duration = struct.unpack('>IQ', data[child_body + 20:child_body + 32])
-            elif child_body + 20 <= len(data):
+            elif child_body + 20 <= child_end:
                 timescale, duration = struct.unpack('>II', data[child_body + 12:child_body + 20])
             else:
                 return None
@@ -243,12 +262,15 @@ def audio_duration(path: Path) -> float | None:
     except OSError:
         return None
     suffix = Path(path).suffix.lower()
-    if suffix == '.wav':
-        return _wav_duration(data)
-    if suffix == '.mp3':
-        return _mp3_duration(data)
-    if suffix == '.m4a':
-        return _m4a_duration(data)
+    try:
+        if suffix == '.wav':
+            return _wav_duration(data)
+        if suffix == '.mp3':
+            return _mp3_duration(data)
+        if suffix == '.m4a':
+            return _m4a_duration(data)
+    except (struct.error, IndexError):
+        return None
     return None
 
 
@@ -273,7 +295,8 @@ def slide_narration(settings: NarrationSettings, page_stem: str, transition_ms: 
     slide.commands.append(('media.options', {'autoplay': True, 'acrossSlides': False, 'hide': True}))
     if settings.timings:
         lead_in = narration_lead_in_seconds(transition_ms / 1000, start_floor=settings.start_floor)
-        advance_ms = round((lead_in + duration + settings.padding) * 1000)
+        # Upstream `_seconds_to_ms` truncates (`int`), so total.srt/narration_sync stay exact.
+        advance_ms = int((lead_in + duration + settings.padding) * 1000)
         # advClick=0 like upstream recorded narration; DeckCraft starts the audio
         # at the transition (delay 0), so only the advance carries the lead-in.
         slide.commands.append(('transition.timing', {'after': advance_ms, 'onClick': False}))

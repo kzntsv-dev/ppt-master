@@ -8,6 +8,7 @@ import io
 import json
 import math
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -1504,6 +1505,20 @@ def _wav_bytes(seconds: float, rate: int = 24000) -> bytes:
     return buffer.getvalue()
 
 
+def _iso_box(kind: bytes, body: bytes) -> bytes:
+    return struct.pack('>I4s', 8 + len(body), kind) + body
+
+
+def _m4a_bytes(timescale: int, duration: int, version: int = 0) -> bytes:
+    """ftyp + moov/mvhd in the 32-bit (version 0) or 64-bit (version 1) layout."""
+    if version == 1:
+        body = b'\x01\x00\x00\x00' + b'\x00' * 16 + struct.pack('>IQ', timescale, duration)
+    else:
+        body = b'\x00\x00\x00\x00' + b'\x00' * 8 + struct.pack('>II', timescale, duration)
+    ftyp = _iso_box(b'ftyp', b'M4A \x00\x00\x00\x00M4A isom')
+    return ftyp + _iso_box(b'moov', _iso_box(b'mvhd', body))
+
+
 def _narration_project(tmp: str, pages: tuple[str, ...] = ('p01.svg',),
                        audio: dict[str, bytes] | None = None) -> tuple[Path, list[Path]]:
     project = Path(tmp) / 'demo'
@@ -1543,11 +1558,11 @@ class NarrationMappingTests(unittest.TestCase):
             ('insert.audio', {'path': str(audio_dir / 'p01.mp3'), 'rect': AUDIO_MARKER_RECT}),
             ('media.options', MEDIA_OPTIONS),
             ('transition.timing', {
-                'after': round((0.4 + 50 * MP3_FRAME_SECONDS + 0.5) * 1000), 'onClick': False,
+                'after': int((0.4 + 50 * MP3_FRAME_SECONDS + 0.5) * 1000), 'onClick': False,
             }),
         ])
         self.assertEqual(second.commands[-1], ('transition.timing', {
-            'after': round((0.4 + 100 * MP3_FRAME_SECONDS + 0.5) * 1000), 'onClick': False,
+            'after': int((0.4 + 100 * MP3_FRAME_SECONDS + 0.5) * 1000), 'onClick': False,
         }))
         self.assertEqual(len(settings.warnings), 1)
         self.assertIn('no start delay', settings.warnings[0])
@@ -1584,6 +1599,73 @@ class NarrationMappingTests(unittest.TestCase):
             path.write_bytes(b'not audio at all')
             self.assertIsNone(audio_duration(path))
             self.assertIsNone(audio_duration(Path(tmp) / 'missing.mp3'))
+
+    def test_m4a_duration_comes_from_the_mvhd_box(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, data, expected in (
+                ('v0.m4a', _m4a_bytes(1000, 1500), 1.5),
+                ('v1.m4a', _m4a_bytes(44100, 88200, version=1), 2.0),
+            ):
+                path = Path(tmp) / name
+                path.write_bytes(data)
+                with self.subTest(name=name):
+                    self.assertAlmostEqual(audio_duration(path), expected, places=3)
+
+    def test_malformed_m4a_has_no_duration(self) -> None:
+        ftyp = _iso_box(b'ftyp', b'M4A \x00\x00\x00\x00M4A isom')
+        # An empty mvhd box whose following box bytes would read as timescale 1000,
+        # duration 990 (0.99 s) if the mvhd body bounds were ignored.
+        empty_mvhd = _iso_box(b'mvhd', b'')
+        trailing = _iso_box(b'free', b'\x00' * 4 + struct.pack('>II', 1000, 990) + b'\x00' * 20)
+        cases = {
+            'no_ftyp.m4a': b'\x00\x00\x00\x20moov\x00\x00\x00\x08mvhd',
+            'short_mvhd.m4a': ftyp + b'\x00\x00\x00\x20moov\x00\x00\x00\x08mvhd',
+            'empty_mvhd.m4a': ftyp + _iso_box(b'moov', empty_mvhd + trailing),
+            'no_mvhd.m4a': ftyp,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            for name, data in cases.items():
+                path = Path(tmp) / name
+                path.write_bytes(data)
+                with self.subTest(name=name):
+                    self.assertIsNone(audio_duration(path))
+
+    def test_mp3_duration_skips_the_id3v1_footer(self) -> None:
+        # The ID3v1 tag can carry a false MPEG sync (0xFF 0xFB ...); it is no audio.
+        tag = b'TAG' + b'\xff\xfb\x90\xc0' + b'\x00' * 121
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'page.mp3'
+            path.write_bytes(_mp3_frames(50) + tag)
+            self.assertAlmostEqual(audio_duration(path), 50 * MP3_FRAME_SECONDS, places=6)
+
+    def test_start_floor_warning_is_silent_without_a_floor(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _, _, settings = self._settings(
+                tmp, ('p01.svg',), {'p01.wav': _wav_bytes(1.0)},
+                SimpleNamespace(
+                    narration_audio_dir='audio', use_narration_timings=True,
+                    narration_start_floor=0,
+                ),
+            )
+        self.assertEqual(settings.warnings, [])
+
+    def test_recorded_narration_advance_truncates_like_upstream_ms(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            project, pages = _narration_project(tmp, ('p01.svg',), {'p01.wav': _wav_bytes(0.7, rate=44100)})
+            settings = resolve_narration(project, SimpleNamespace(
+                recorded_narration='audio', narration_start_floor=0.8, narration_padding=0.5,
+            ), pages)
+            slide = slide_narration(settings, 'p01', 400)
+        # 0.4 + 30869/44100 + 0.5 = 1.599977 s: upstream _seconds_to_ms truncates to 1599.
+        self.assertEqual(slide.commands[-1], ('transition.timing', {'after': 1599, 'onClick': False}))
+
+    def test_recorded_narration_rejects_unreadable_audio_durations(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            project, pages = _narration_project(tmp, ('p01.svg',), {'p01.m4a': b'not audio'})
+            with self.assertRaises(ValueError) as ctx:
+                resolve_narration(project, SimpleNamespace(recorded_narration='audio'), pages)
+        self.assertIn('readable audio durations', str(ctx.exception))
+        self.assertIn('p01', str(ctx.exception))
 
     def test_recorded_narration_requires_audio_for_every_page(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1698,6 +1780,43 @@ class ExportNarrationTests(unittest.TestCase):
         self.assertIn('p01.wav', warn_text)
         self.assertNotIn('advTm=', slide)
         self.assertNotIn('<a:audioFile', slide)
+
+    @unittest.skipUnless(find_deckcraft_cli(), 'deckcraft-cli not found in PATH')
+    def test_recorded_narration_with_unreadable_audio_exits_1(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            project, _ = _narration_project(tmp, ('p01.svg',), {'p01.m4a': b'not audio'})
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rc = export_deckcraft(project, SimpleNamespace(
+                    output=None, source=None, recorded_narration='audio',
+                ))
+        self.assertEqual(rc, 1)
+        self.assertIn('readable audio durations', err.getvalue())
+        self.assertIn('p01', err.getvalue())
+
+    @unittest.skipUnless(find_deckcraft_cli(), 'deckcraft-cli not found in PATH')
+    def test_recorded_narration_rejects_on_click_animations(self) -> None:
+        cases = (
+            ('cli', dict(animation='auto', animation_trigger='on-click'), None),
+            ('sidecar', {}, {
+                'version': 1,
+                'slides': {'p01': {'animation': {'effect': 'auto', 'trigger': 'on-click'}}},
+            }),
+        )
+        for label, extra, config in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                project, _ = _narration_project(
+                    tmp, ('p01.svg',), {'p01.mp3': _mp3_frames(50)})
+                if config is not None:
+                    (project / 'animations.json').write_text(json.dumps(config), encoding='utf-8')
+                err = io.StringIO()
+                with redirect_stderr(err):
+                    rc = export_deckcraft(project, SimpleNamespace(
+                        output=None, source=None, recorded_narration='audio', **extra,
+                    ))
+                self.assertEqual(rc, 1)
+                self.assertIn('on-click object animations', err.getvalue())
+                self.assertIn('p01', err.getvalue())
 
     @unittest.skipUnless(find_deckcraft_cli(), 'deckcraft-cli not found in PATH')
     def test_narration_and_object_animations_share_one_export(self) -> None:
