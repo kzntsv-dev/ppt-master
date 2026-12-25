@@ -1,0 +1,164 @@
+#!/usr/bin/env python3
+"""
+PPT Master - DeckCraft Video Export
+
+Turns one DeckCraft export into an MP4: `deckcraft-cli render --all` draws one
+PNG per slide, each held for the slide's advance time (`transition.timing.after`
+of the generated command lines, the value DeckCraft exports as `advTm`), and
+`ffmpeg` joins the frames, starting every page's narration audio at its slide.
+Transitions and object animations are not drawn frame by frame: a slide is its
+static PNG.
+
+Usage:
+    Imported by `svg_to_deckcraft.export_deckcraft` for `--deckcraft-video OUT.mp4`;
+    not a standalone CLI.
+    code = export_video(deck_path, lines, out_path, cli)
+
+Examples:
+    python3 skills/ppt-master/scripts/svg_to_pptx.py projects/demo --backend deckcraft --deckcraft-video demo.mp4
+
+Dependencies:
+    External `deckcraft-cli` (0.20+) and `ffmpeg` (libx264, aac) on PATH.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+
+# A slide without an auto-advance (`advTm`) has no hold time in the deck model.
+DEFAULT_SLIDE_MS = 3000
+FPS = 30
+# A 960x540 pt slide at 2 px/pt is 1920x1080.
+SCALE = 2
+
+
+@dataclass
+class VideoSlide:
+    """One video slide: its rendered PNG, hold time and narration audio."""
+
+    image: Path
+    milliseconds: int
+    audio: Path | None = None
+
+
+def slide_specs(lines: list[str], default_ms: int = DEFAULT_SLIDE_MS) -> list[tuple[int, Path | None]]:
+    """(hold ms, narration audio) per slide, read from the DeckCraft command lines.
+
+    The hold time is the slide's last `transition.timing.after` — the value DeckCraft
+    exports as `advTm`; narration timings are emitted last and so win over a sidecar
+    or `--auto-advance` timing. A slide without a positive advance holds `default_ms`.
+    """
+    specs: list[tuple[int, Path | None]] = []
+    for line in lines:
+        command, separator, payload = line.partition('=')
+        if not separator:
+            continue
+        if command == 'slide.new':
+            specs.append((default_ms, None))
+        elif command == 'transition.timing' and specs:
+            after = json.loads(payload).get('after')
+            if isinstance(after, (int, float)) and after > 0:
+                specs[-1] = (int(after), specs[-1][1])
+        elif command == 'insert.audio' and specs:
+            specs[-1] = (specs[-1][0], Path(json.loads(payload)['path']))
+    return specs
+
+
+def ffmpeg_command(ffmpeg: str, slides: list[VideoSlide], out_path: Path, fps: int = FPS) -> list[str]:
+    """ffmpeg argv: one looped PNG per slide joined by `concat`, narration delayed per slide."""
+    args = [ffmpeg, '-y', '-loglevel', 'error']
+    for slide in slides:
+        args.extend(['-loop', '1', '-t', f'{slide.milliseconds / 1000:.3f}', '-i', str(slide.image)])
+    audio_count = 0
+    chains = [
+        ''.join(f'[{index}:v]' for index in range(len(slides)))
+        + f'concat=n={len(slides)}:v=1:a=0,fps={fps},format=yuv420p[v]',
+    ]
+    labels: list[str] = []
+    start_ms = 0
+    for slide in slides:
+        if slide.audio is not None:
+            args.extend(['-i', str(slide.audio)])
+            labels.append(f'[a{audio_count}]')
+            chains.append(
+                f'[{len(slides) + audio_count}:a]atrim=duration={slide.milliseconds / 1000:.3f},'
+                f'aresample=48000,aformat=channel_layouts=stereo,'
+                f'adelay={start_ms}:all=1[a{audio_count}]',
+            )
+            audio_count += 1
+        start_ms += slide.milliseconds
+    if labels:
+        # apad + `-t` keep the audio stream as long as the video on a quiet tail.
+        chains.append(''.join(labels) + f'amix=inputs={len(labels)}:normalize=0,apad[a]')
+    args.extend(['-filter_complex', ';'.join(chains), '-map', '[v]'])
+    if labels:
+        args.extend(['-map', '[a]', '-c:a', 'aac'])
+    args.extend([
+        '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-movflags', '+faststart',
+        '-t', f'{start_ms / 1000:.3f}', str(out_path),
+    ])
+    return args
+
+
+def export_video(deck_path: Path, lines: list[str], out_path: Path, cli: str) -> int:
+    """Render `deck_path` and encode the MP4 `out_path`; returns a process exit code."""
+    ffmpeg = shutil.which('ffmpeg')
+    if ffmpeg is None:
+        print(
+            'Error: DeckCraft video: ffmpeg not found on PATH; install ffmpeg (libx264/aac).',
+            file=sys.stderr,
+        )
+        return 1
+    specs = slide_specs(lines)
+    if not specs:
+        print('Error: DeckCraft video: no slides in the DeckCraft command script.', file=sys.stderr)
+        return 1
+    out_path = Path(out_path)
+    if not out_path.suffix:
+        out_path = out_path.with_suffix('.mp4')
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    # ffmpeg writes a sibling `.part` file that only replaces the target on success,
+    # so a failed encode leaves no half MP4 behind.
+    partial = out_path.with_name(f'{out_path.stem}.part{out_path.suffix}')
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            result = subprocess.run(
+                [cli, 'render', str(deck_path), '--all', '--scale', str(SCALE), tmp],
+                capture_output=True, text=True, encoding='utf-8', errors='replace',
+            )
+            frames = sorted(Path(tmp).glob('slide-*.png'))
+            if result.returncode != 0 or len(frames) != len(specs):
+                detail = (result.stderr or result.stdout).strip()
+                print(
+                    f'Error: DeckCraft video: deckcraft-cli render failed (exit {result.returncode}, '
+                    f'{len(frames)} of {len(specs)} slides drawn): {detail}',
+                    file=sys.stderr,
+                )
+                return 1
+            slides = [
+                VideoSlide(image, milliseconds, audio)
+                for image, (milliseconds, audio) in zip(frames, specs)
+            ]
+            result = subprocess.run(
+                ffmpeg_command(ffmpeg, slides, partial),
+                capture_output=True, text=True, encoding='utf-8', errors='replace',
+            )
+            if result.returncode != 0 or not partial.is_file():
+                detail = (result.stderr or result.stdout).strip()
+                print(
+                    f'Error: DeckCraft video: ffmpeg failed (exit {result.returncode}): {detail}',
+                    file=sys.stderr,
+                )
+                return 1
+            partial.replace(out_path)
+    finally:
+        partial.unlink(missing_ok=True)
+    total = sum(milliseconds for milliseconds, _audio in specs) / 1000
+    print(f'DeckCraft video: {out_path} ({total:.1f} s)', file=sys.stderr)
+    return 0

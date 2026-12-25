@@ -8,6 +8,7 @@ import io
 import json
 import math
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -19,6 +20,7 @@ import zipfile
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[1]
 if str(SCRIPTS_DIR) not in sys.path:
@@ -36,6 +38,13 @@ from svg_to_deckcraft.narration import (  # noqa: E402
     audio_duration,
     resolve_narration,
     slide_narration,
+)
+from svg_to_deckcraft.video import (  # noqa: E402
+    DEFAULT_SLIDE_MS,
+    VideoSlide,
+    export_video,
+    ffmpeg_command,
+    slide_specs,
 )
 from text_measure import measure_text  # noqa: E402
 
@@ -1835,6 +1844,184 @@ class ExportNarrationTests(unittest.TestCase):
         self.assertIn('animation.add', commands)
         self.assertTrue('<p:animEffect' in slide or '<p:anim' in slide)
         self.assertIn('advTm="2206"', slide)
+
+
+VIDEO_LINES = (
+    'file.new={"blank":true}',
+    'slide.new={"layout":"blank"}',
+    'transition.set={"kind":"fade","duration":400}',
+    'transition.timing={"after":3000}',
+    'insert.audio={"path":"C:/repo/audio/p01.wav","rect":[-36.0,-36.0,36.0,36.0]}',
+    'media.options={"autoplay":true,"acrossSlides":false,"hide":true}',
+    'transition.timing={"after":1900,"onClick":false}',
+    'slide.new={"layout":"blank"}',
+    'transition.timing={"after":2500}',
+    'slide.new={"layout":"blank"}',
+)
+
+
+def _ffprobe(path: Path) -> dict:
+    result = subprocess.run(
+        [
+            shutil.which('ffprobe'), '-v', 'error', '-show_entries',
+            'format=duration:stream=codec_type,codec_name,width,height,pix_fmt',
+            '-of', 'json', str(path),
+        ],
+        capture_output=True, text=True, encoding='utf-8', errors='replace', check=True,
+    )
+    return json.loads(result.stdout)
+
+
+class VideoPlanTests(unittest.TestCase):
+    def test_last_transition_timing_wins_and_audio_stays_on_its_slide(self) -> None:
+        self.assertEqual(slide_specs(list(VIDEO_LINES)), [
+            (1900, Path('C:/repo/audio/p01.wav')),
+            (2500, None),
+            (DEFAULT_SLIDE_MS, None),
+        ])
+
+    def test_zero_advance_falls_back_to_the_default_hold(self) -> None:
+        lines = ['slide.new={"layout":"blank"}', 'transition.timing={"after":0}']
+        self.assertEqual(slide_specs(lines), [(DEFAULT_SLIDE_MS, None)])
+
+
+class VideoCommandTests(unittest.TestCase):
+    def test_command_concats_slides_and_delays_narration_to_its_slide(self) -> None:
+        slides = [
+            VideoSlide(Path('a.png'), 1900, Path('a.wav')),
+            VideoSlide(Path('b.png'), 2500, None),
+            VideoSlide(Path('c.png'), 1000, Path('c.wav')),
+        ]
+        cmd = ffmpeg_command('ffmpeg', slides, Path('out.mp4'))
+        self.assertEqual(cmd[0], 'ffmpeg')
+        self.assertEqual(cmd[cmd.index('-filter_complex') + 1], (
+            '[0:v][1:v][2:v]concat=n=3:v=1:a=0,fps=30,format=yuv420p[v];'
+            '[3:a]atrim=duration=1.900,aresample=48000,aformat=channel_layouts=stereo,'
+            'adelay=0:all=1[a0];'
+            '[4:a]atrim=duration=1.000,aresample=48000,aformat=channel_layouts=stereo,'
+            'adelay=4400:all=1[a1];'
+            '[a0][a1]amix=inputs=2:normalize=0,apad[a]'
+        ))
+        self.assertEqual(
+            [cmd[i + 1] for i, arg in enumerate(cmd) if arg == '-i'],
+            ['a.png', 'b.png', 'c.png', 'a.wav', 'c.wav'],
+        )
+        loops = [tuple(cmd[i:i + 6]) for i in range(len(cmd))]
+        self.assertIn(('-loop', '1', '-t', '1.900', '-i', 'a.png'), loops)
+        self.assertIn(('-loop', '1', '-t', '2.500', '-i', 'b.png'), loops)
+        pairs = list(zip(cmd, cmd[1:]))
+        for pair in (('-map', '[v]'), ('-map', '[a]'), ('-c:v', 'libx264'),
+                     ('-pix_fmt', 'yuv420p'), ('-movflags', '+faststart'), ('-t', '5.400')):
+            self.assertIn(pair, pairs)
+        self.assertEqual(cmd[-1], 'out.mp4')
+
+    def test_command_without_audio_maps_only_the_video(self) -> None:
+        slides = [VideoSlide(Path('a.png'), 2000), VideoSlide(Path('b.png'), 2000)]
+        cmd = ffmpeg_command('ffmpeg', slides, Path('out.mp4'))
+        self.assertEqual(
+            cmd[cmd.index('-filter_complex') + 1],
+            '[0:v][1:v]concat=n=2:v=1:a=0,fps=30,format=yuv420p[v]',
+        )
+        self.assertEqual([cmd[i + 1] for i, arg in enumerate(cmd) if arg == '-i'], ['a.png', 'b.png'])
+        self.assertNotIn('[a]', cmd)
+        self.assertNotIn('-c:a', cmd)
+        self.assertIn(('-t', '4.000'), list(zip(cmd, cmd[1:])))
+
+
+HAS_VIDEO_TOOLS = bool(find_deckcraft_cli() and shutil.which('ffmpeg') and shutil.which('ffprobe'))
+
+
+class ExportVideoTests(unittest.TestCase):
+    @unittest.skipUnless(HAS_VIDEO_TOOLS, 'deckcraft-cli, ffmpeg or ffprobe not found in PATH')
+    def test_narrated_deck_becomes_an_mp4_with_audio(self) -> None:
+        from svg_to_pptx.pptx_package.cli import main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            project, _ = _narration_project(
+                tmp, ('01_cover.svg', '02_body.svg'),
+                {'01_cover.wav': _wav_bytes(1.0), '02_body.wav': _wav_bytes(1.0)},
+            )
+            out = Path(tmp) / 'video' / 'demo.mp4'
+            err = io.StringIO()
+            with redirect_stderr(err), redirect_stdout(io.StringIO()):
+                rc = main([
+                    str(project), '--backend', 'deckcraft', '--recorded-narration', 'audio',
+                    '--deckcraft-video', str(out),
+                ])
+            self.assertEqual(rc, 0, err.getvalue())
+            info = _ffprobe(out)
+        streams = {stream['codec_type']: stream for stream in info['streams']}
+        self.assertEqual(sorted(streams), ['audio', 'video'])
+        self.assertEqual(streams['video']['codec_name'], 'h264')
+        self.assertEqual(streams['video']['pix_fmt'], 'yuv420p')
+        self.assertEqual((streams['video']['width'], streams['video']['height']), (1920, 1080))
+        self.assertEqual(streams['audio']['codec_name'], 'aac')
+        # 2 x (0.4 s lead-in + 1.0 s wav + 0.5 s padding) = 3.8 s
+        self.assertAlmostEqual(float(info['format']['duration']), 3.8, delta=0.15)
+
+    @unittest.skipUnless(HAS_VIDEO_TOOLS, 'deckcraft-cli, ffmpeg or ffprobe not found in PATH')
+    def test_deck_without_narration_becomes_a_video_without_audio(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            project, _ = _narration_project(tmp, ('p01.svg', 'p02.svg'))
+            out = Path(tmp) / 'demo.mp4'
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rc = export_deckcraft(project, SimpleNamespace(
+                    output=None, source=None, auto_advance=2.0, deckcraft_video=str(out),
+                ))
+            self.assertEqual(rc, 0, err.getvalue())
+            info = _ffprobe(out)
+        self.assertEqual([stream['codec_type'] for stream in info['streams']], ['video'])
+        self.assertAlmostEqual(float(info['format']['duration']), 4.0, delta=0.15)
+
+
+class VideoErrorTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which('ffmpeg'), 'ffmpeg not found in PATH')
+    def test_render_failure_reports_the_error_and_writes_no_video(self) -> None:
+        failed = subprocess.CompletedProcess([], 1, '', 'render boom')
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / 'demo.mp4'
+            err = io.StringIO()
+            with mock.patch('svg_to_deckcraft.video.subprocess.run', return_value=failed), \
+                    redirect_stderr(err):
+                rc = export_video(Path(tmp) / 'demo.pptx', list(VIDEO_LINES), out, 'deckcraft-cli')
+            leftovers = sorted(path.name for path in Path(tmp).iterdir())
+        self.assertEqual(rc, 1)
+        self.assertIn('render failed', err.getvalue())
+        self.assertIn('render boom', err.getvalue())
+        self.assertEqual(leftovers, [])
+
+    @unittest.skipUnless(shutil.which('ffmpeg'), 'ffmpeg not found in PATH')
+    def test_ffmpeg_failure_reports_the_error_and_leaves_no_partial_file(self) -> None:
+        def fake_run(argv, **kwargs):
+            if argv[1] == 'render':
+                frames = Path(argv[-1])
+                frames.mkdir(parents=True, exist_ok=True)
+                for index in (1, 2, 3):
+                    (frames / f'slide-{index:02d}.png').write_bytes(b'png')
+                return subprocess.CompletedProcess(argv, 0, '', '')
+            return subprocess.CompletedProcess(argv, 1, '', 'ffmpeg boom')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / 'demo.mp4'
+            err = io.StringIO()
+            with mock.patch('svg_to_deckcraft.video.subprocess.run', side_effect=fake_run), \
+                    redirect_stderr(err):
+                rc = export_video(Path(tmp) / 'demo.pptx', list(VIDEO_LINES), out, 'deckcraft-cli')
+            leftovers = sorted(path.name for path in Path(tmp).iterdir())
+        self.assertEqual(rc, 1)
+        self.assertIn('ffmpeg failed', err.getvalue())
+        self.assertIn('ffmpeg boom', err.getvalue())
+        self.assertEqual(leftovers, [])
+
+    def test_video_flag_requires_the_deckcraft_backend(self) -> None:
+        from svg_to_pptx.pptx_package.cli import main
+
+        err = io.StringIO()
+        with redirect_stderr(err):
+            rc = main(['C:/nonexistent/project', '--deckcraft-video', 'demo.mp4'])
+        self.assertEqual(rc, 1)
+        self.assertIn('--deckcraft-video requires --backend deckcraft', err.getvalue())
 
 
 if __name__ == '__main__':

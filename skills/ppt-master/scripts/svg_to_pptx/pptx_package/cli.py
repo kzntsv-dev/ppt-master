@@ -2262,6 +2262,11 @@ Recorded narration:
              '(SVG -> DeckCraft commands -> .deckcraft -> .pptx).',
     )
     parser.add_argument(
+        '--deckcraft-video', metavar='OUT.mp4', default=None,
+        help='Also encode the DeckCraft export into an MP4 (--backend deckcraft only; '
+             'needs deckcraft-cli and ffmpeg on PATH).',
+    )
+    parser.add_argument(
         '--quick-generate',
         action='store_true',
         help=(
@@ -2413,6 +2418,9 @@ Recorded narration:
         return 1
     if args.also_pdf and not args.publish_draft:
         print("Error: --also-pdf requires --publish-draft.", file=sys.stderr)
+        return 1
+    if args.deckcraft_video and args.backend != 'deckcraft':
+        print('Error: --deckcraft-video requires --backend deckcraft.', file=sys.stderr)
         return 1
     if args.backend == 'deckcraft':
         # Transitional seam (task:5931): the converter (task:5932) moves this

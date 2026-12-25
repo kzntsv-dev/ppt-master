@@ -13,6 +13,7 @@ Usage:
 
 Examples:
     python3 skills/ppt-master/scripts/svg_to_pptx.py projects/demo --backend deckcraft
+    python3 skills/ppt-master/scripts/svg_to_pptx.py projects/demo --backend deckcraft --deckcraft-video demo.mp4
 
 Dependencies:
     External `deckcraft-cli` (0.20+); Python standard library only.
@@ -35,6 +36,7 @@ from svg_to_pptx.pptx_package.discovery import find_svg_files  # noqa: E402
 from svg_to_deckcraft.converter import build_script, shape_ids_from_answers  # noqa: E402
 from svg_to_deckcraft.motion import resolve_motion  # noqa: E402
 from svg_to_deckcraft.narration import resolve_narration  # noqa: E402
+from svg_to_deckcraft.video import export_video  # noqa: E402
 
 
 class DeckcraftBackendError(RuntimeError):
@@ -179,6 +181,9 @@ def export_deckcraft(project_path: Path, options: Any) -> int:
         print(f'Error: deckcraft-cli run failed (exit {result.returncode}): {detail}', file=sys.stderr)
         return 1
     print(f'DeckCraft export: {pptx_path} (+ {deckcraft_path.name})', file=sys.stderr)
+    video = getattr(options, 'deckcraft_video', None)
+    if video:
+        return export_video(pptx_path, script.lines, Path(video), cli)
     return 0
 
 
