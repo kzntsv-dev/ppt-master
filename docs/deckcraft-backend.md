@@ -77,6 +77,8 @@ MVP from task:5932). `done` = emitted today; `gap` = not emitted, see the gap li
   `allow_fallback=False` (`output` → `svg_output`, `final` → `svg_final`, or any
   project-relative directory name). Default is `output`; there is **no** silent
   `svg_output` → `svg_final` fallback — pass `-s final` explicitly.
+- `--deckcraft-video OUT.mp4` (deckcraft backend only) additionally encodes the export
+  to an MP4; see the Video export section.
 - The intermediate command script is written for debugging to
   `PROJECT/validation/<output stem>.commands.txt`, never next to the deliverable.
 - Converter warnings (a page whose native chart/table fell back to its SVG shapes) go
@@ -142,14 +144,62 @@ MVP from task:5932). `done` = emitted today; `gap` = not emitted, see the gap li
   the same id keep today's last-one-wins mapping and warn that only the last group is
   animated.
 
+## Video export (`--deckcraft-video`)
+
+`svg_to_pptx.py PROJECT --backend deckcraft --deckcraft-video OUT.mp4 [narration flags]`
+also encodes the deck to an MP4 (task:5936, `svg_to_deckcraft/video.py`). The flag
+is inert without `--backend deckcraft` only in that it is rejected (exit 1:
+`--deckcraft-video requires --backend deckcraft`); without the flag nothing changes.
+Needs `deckcraft-cli` and `ffmpeg` (libx264/aac) on `PATH`.
+
+Pipeline, after the `.pptx` is written:
+
+1. `deckcraft-cli render <exported .pptx> --all --scale 2 <tmpdir>`: one `slide-NN.png`
+   per slide at 1920x1080 (a 960x540 pt slide at 2 px/pt). The frame count must equal
+   the slide count.
+2. Hold time per slide = that slide's last `transition.timing.after` in the generated
+   command lines — the value DeckCraft exports as `advTm` (verified: `after: 1900` →
+   `advTm="1900"`). No PPTX/zip parsing: the timing comes from the same motion/narration
+   data that produced the deck. Narration timings are emitted last for a narrated page,
+   so they win over a sidecar `auto_advance` or `--auto-advance`. A slide with no
+   timing (or `after: 0`) holds 3.0 s (`DEFAULT_SLIDE_MS`). The transition duration is
+   not added.
+3. Audio: every page that emitted `insert.audio` contributes its file at its slide
+   start (sum of the previous holds), trimmed at that slide's end (`atrim`), resampled
+   to 48 kHz stereo and mixed (`amix normalize=0`, `apad` to the video length). This is
+   the model DeckCraft plays: audio begins at the slide transition, no start delay (see
+   the narration start-floor gap above).
+4. ffmpeg: one `-loop 1 -t <hold>` PNG input per slide, `concat=n=N:v=1:a=0` filter,
+   `fps=30`, `libx264`, `yuv420p`, `-movflags +faststart`, output capped at the total
+   hold by `-t`.
+5. A deck without narration audio gives a video with **no audio stream** (not a silent
+   track).
+6. Output is written as `<stem>.part.mp4` and renamed on success, so a render or ffmpeg
+   failure leaves no half file; failures print `Error: DeckCraft video: …` to stderr and
+   exit 1 (the `.pptx` from the same run stays valid). Success prints
+   `DeckCraft video: <path> (<seconds> s)`.
+
+Limits (gaps):
+
+- **Static slides**: each slide is one PNG of the slide's final state. Object
+  animations (`animation.add`) and slide transitions are not rendered frame by frame —
+  `deckcraft-cli render-transition` can draw transition frames at given `--t` times,
+  but the video does not call it and adds no ffmpeg fade. A transition costs nothing in
+  the timeline.
+- **No `--scale` / fps options**: 1920x1080 at 30 fps are fixed.
+- **Only in the exporting run**: the video is built from the command lines of the export
+  that just ran (`--deckcraft-video` needs `--backend deckcraft`); there is no mode that
+  encodes an existing `.pptx`/`.deckcraft` without exporting it again.
+
 ## Gaps and how they are closed
 
 - **No SVG import in DeckCraft** → this converter is the import path.
 - **No equation/OMML commands** → formulas become pictures (upstream already has a
   formula→SVG renderer) or plain text. Open question for upstream parity.
-- **No MP4 export** → PNG frames (`render --all`, transitions via
-  `render-transition`) + `ffmpeg` + mixed audio. The PowerPoint native encoder stays
-  the fallback for the `pptx` backend.
+- **MP4 export is static slides** (task:5936) → `--deckcraft-video OUT.mp4`: PNG per
+  slide (`render --all --scale 2`) + `ffmpeg` + mixed narration audio, done; slide
+  transitions and object animations are not drawn frame by frame (see the Video export
+  section). The PowerPoint native encoder stays the fallback for the `pptx` backend.
 - **Path parsing stops on `A`/`S`/`T`** (arcs, smooth curves): points parsed so far are
   kept. Close when authored pages use them.
 - **Transforms**: `translate`, `scale`, `matrix`, `rotate(deg cx cy)` and transforms on
