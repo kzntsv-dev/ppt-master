@@ -62,7 +62,7 @@ MVP from task:5932). `done` = emitted today; `gap` = not emitted, see the gap li
 | groups / z-order | `arrange.group`, `arrange.reorder`, `arrange.bringToFront` | later task (document order is kept as authored) |
 | native chart slots | `insert.chart` + `chart.options` (title, legend, dataLabels, gridlines, textColor) + companion `insert.textBox` for the bounded `title`, `subtitle`, `caption`, `source` and `note`/`notes`/`footnote` entries | done for `column`/`bar` (clustered, stacked), `area` (standard, stacked), `line` (standard), `pie`, `doughnut`, `radar`; the type and grouping are normalized by upstream `_chart_kind`/`_chart_grouping` (aliases `columnStacked`, `donut`, case, `chart_grouping`, `{"type":"column","stacked":true}`); series values are coerced to numbers with upstream `_chart_point_value`, and a non-numeric value or a malformed `series` keeps the fallback with a warning; data goes in `insert.chart` itself (`chart.data` not repeated); other types/groupings: **gap** — warning, fallback shapes kept |
 | native table slots | `insert.table` + `table.options` (header row, banding) + `table.borders` + `table.columnWidth`/`table.rowHeight` (from `column_widths`/`row_heights`) + `table.merge` (`row_span`/`col_span`) + `text.set {cell}` with `table.selectCells` + `format.*` per cell | done for `ppt-master.semantic-table.v2` (defaults/cell styles expanded by `semantic_table.expand_semantic_table_payload`); formatting is scoped by `table.selectCells` — DeckCraft applies `format.*` to the current selection or, without one, to every written cell; invalid `table.merge` (out-of-grid, overlapping) keeps the fallback with a warning; table-wide colour/padding style fields: gap |
-| formulas (OMML) | — | **gap** — no equation command in DeckCraft 0.20.0; render to picture or text |
+| formulas (OMML) | — (preview shapes/text) | **gap, no content loss**: DeckCraft 0.20.0 has no equation/OMML command, so the marker keeps its authored SVG preview (the fallback upstream ships for non-PowerPoint clients) — `data-pptx-replace-with="formula"` → its preview's own `insert.textBox`/`shape.*` commands, `data-pptx-inline-formula` → the preview run inside its line's text box; every marker warns, and a blank preview gets a readable one derived from the LaTeX — see Formulas |
 | animations (entrance/emphasis/path/exit) | `animation.add {effect, class, option, start, duration, delay, ids}` | done for the upstream presets with a DeckCraft counterpart and for every `path_*` preset (upstream OOXML path string via `effect:"customPath", class:"path"`); sources: `-a/--animation` (`auto`, `mixed`, `random`, one effect, `none`), `--animation-duration`, `--animation-trigger`, `--animation-stagger`, `animations.json` `defaults.animation` / `slides.<stem>.animation` (`effect`, `effect_options.direction`, `duration`, `stagger`, `trigger`) and `slides.<stem>.groups.<group id>` (legacy single-effect object or the `effects[]` envelope, each row with `effect`, `effect_options.direction`, `duration`, `delay`, `order`, `trigger`); a group is explicit, like upstream, when any of its rows names a non-`none` effect (`animation_group_effect_entries`), so `groups.<id>.effects: [{effect: …}]` animates even under the CLI-default `-a none`; targets are the top-level `<g id>` groups upstream animates (chrome skipped unless named in the sidecar, top-level primitives fallback ≤ 8); order, Start mode, default stagger delay and per-group overrides reuse upstream `ordered_animation_effects` / `pick_animation_effect`; `option` reproduces the upstream preset default (`split`→`vertIn`, `strips`→`ld`, `wipe`→`t`) and the upstream direction (`fly`/`wipe`/`split`/`strips`, incl. legacy aliases such as `-a fly_left` → `fly` `l`), verified against the exported `animEffect filter`; unmapped presets, `trigger_shape`, other `effect_options` (amount, size, color, `relative`, …), Morph pairs and timing modifiers: **gap** — warning, that row is left out (or plays with the DeckCraft default option) |
 | slide transitions | `transition.set {kind, duration, option}`, `transition.timing {after}`, `show.setup {type: "kiosk", loop: true}` | done: `-t/--transition` and `--transition-duration`, then `animations.json` `defaults.transition` / `slides.<stem>.transition` (`effect`, `duration`, `auto_advance`); the 48 canonical upstream keys map onto the DeckCraft gallery (`random_bars`→`randomBar`, `page_curl`→`pageCurlDouble`, `ferris_wheel`→`ferris`, `fly_through`→`flythrough`, `checkerboard`→`checker`, …) and `option` is sent wherever DeckCraft's default preset differs from upstream (`page_curl`→`pageCurlDouble` `singleR`, `push` `r`, `split` `horzOut`, `reveal` `smoothlyRight`, `cover`/`uncover`/`vortex`/`switch`/`flip`/`gallery`/`cube`/`rotate`/`orbit`/`ferris`/`conveyor`/`pan` `r`, `fall_over`/`drape`/`peel_off`/`wind`/`airplane`/`origami` `r`, `shred` `stripsOut`, `window` `horz`); `--kiosk` emits `show.setup {type: "kiosk", loop: true}` once after `file.new` (`ppt/presProps.xml`: `<p:showPr loop="1"><p:kiosk/>`); `--no-animations` suppresses transition and object motion but still reads the sidecar for `auto_advance` (upstream `advance_only_config`) and, like upstream, refuses to combine with `-t`, `--transition-duration`, `-a`, `--animation-duration`, `--animation-trigger` or `--animation-stagger`; `-t none` emits no `transition.set`, only `transition.timing` when auto-advance is set; an unknown kind warns and falls back to fade; transition `effect_options`, option-carrying aliases and sounds: **gap** (see below) |
 | speaker notes | `slide.notes` | later task |
@@ -81,7 +81,8 @@ MVP from task:5932). `done` = emitted today; `gap` = not emitted, see the gap li
   to an MP4; see the Video export section.
 - The intermediate command script is written for debugging to
   `PROJECT/validation/<output stem>.commands.txt`, never next to the deliverable.
-- Converter warnings (a page whose native chart/table fell back to its SVG shapes) go
+- Converter warnings (a page whose native chart/table fell back to its SVG shapes, a formula
+  kept as its SVG preview) go
   to stderr and to `PROJECT/validation/<output stem>.warnings.txt`; the file is
   rewritten per export and removed when the export has no warnings. An identical
   message coming from several slides is reported once (first slide wins).
@@ -199,11 +200,81 @@ Limits (gaps):
   that just ran (`--deckcraft-video` needs `--backend deckcraft`); there is no mode that
   encodes an existing `.pptx`/`.deckcraft` without exporting it again.
 
+## Formulas
+
+DeckCraft 0.20.0 has no equation/OMML command in its registry (`deckcraft-cli commands |
+grep -i equation` is empty), so a formula cannot be editable math in this backend.
+Upstream `--backend pptx` compiles the marker's LaTeX to OMML (`a14:m` + `m:oMath`) and
+keeps the authored SVG preview as its `mc:Fallback` shapes; the DeckCraft backend ships
+**that preview** (task:5937, `_formula` / `_inline_formulas` in
+`svg_to_deckcraft/converter.py`).
+
+| SVG formula source | DeckCraft output | Converter status |
+|---|---|---|
+| `<g data-pptx-replace-with="formula">` with `<metadata type="application/json">` and a preview (`<text>`, shapes, lines, paths) | the preview's own commands in z-order — `insert.textBox` + `format.*` per `<text>` line, `shape.*` per preview shape; the group keeps its `<g id>` so it stays animatable | done; the marker is validated with upstream `validate_formula_payload` (payload, LaTeX, non-empty preview, no raw LaTeX), one warning per marker |
+| inline `<tspan data-pptx-inline-formula="…">aᵢ/bᵢ</tspan>` | the preview run inside its line's `insert.textBox` | done; validated with upstream `inline_formula_marker_errors`, one warning per page |
+| broken marker: no preview content | readable one-line preview derived from the LaTeX with upstream `_preview_root(compile_latex_to_omml(latex))` (the same preview `Slide.formula` writes for the same LaTeX), fitted into the marker bounds | done; the warning names the cause and says the preview was derived |
+| broken marker: invalid/missing metadata, missing `latex`, empty or raw-LaTeX preview | the preview shapes as authored | warning carries the upstream error; nothing is dropped silently |
+| editable math (OMML) | — | **gap**: not representable in DeckCraft 0.20.0 |
+
+Why the preview rather than a picture or plain text:
+
+- The preview **is** the authoring contract (`references/native-formula.md` §2.2: "preview
+  is ordinary SVG … no `<image>` … no visible raw LaTeX commands") and the exact thing
+  upstream puts in `mc:Fallback` for clients without Office Math, so a DeckCraft deck
+  shows what a non-PowerPoint viewer of the PPTX shows. No new dependency, no network.
+- PNG is not available offline: `latex_render.py` fetches PNGs from external LaTeX
+  providers over the network (Pillow only measures them, via a manifest), and the venv has
+  no local LaTeX renderer (no `latex`/`pdflatex` on `PATH`, matplotlib not installed, only
+  Pillow); a picture would also be less editable than preview text, not more.
+- Raw LaTeX text is rejected by the contract (`\frac{…}` must never be visible); the
+  Unicode preview text is what the author already supplied.
+
+What is lost: math editability (PowerPoint's equation editor / OMML) and the exact math
+typography (stretchy fraction bars, radicals) — the preview is the linear text and/or
+the shapes the author drew. A centred vector preview (fraction bar `<line>` + two
+`<text>` runs) converts shape for shape and stays editable text.
+
+Checks that nothing is dropped silently:
+
+1. every block marker warns `formula <id>: … DeckCraft has no OMML/equation command, kept
+   the SVG preview shapes`; inline markers warn once per page `inline formula: DeckCraft
+   has no OMML/equation command, kept the preview text of N marker(s)`;
+2. every `<text>` inside a block marker must appear (whitespace-insensitive) in the
+   `insert.textBox` text emitted for that marker, otherwise the warning names the missing
+   string (`preview text '…' was not converted`);
+3. a marker that emitted no shape at all gets the derived readable preview (block: inside
+   the marker bounds, inline: substituted into its line) or a warning saying nothing
+   could be derived;
+4. the marker is validated with the upstream formula contract before the warning claims
+   the preview is kept (`validate_formula_payload(payload, preview=elem)`,
+   `inline_formula_marker_errors(root)`).
+
+Gaps:
+
+- **No editable math**: DeckCraft 0.20.0 writes no `a14:m`/`m:oMath`. Close when DeckCraft
+  gains an equation command: emit `compile_latex_to_omml(latex)` for the marker instead of
+  the preview shapes.
+- **Preview geometry limits are inherited**: a preview `<path>` with `A`/`S`/`T` stops at
+  the arc (see the path gap below), `<use>` inside a preview is skipped, and preview text
+  nested in `<a>` is not walked — all rare in authored previews (`Slide.formula` writes one
+  `<text>`; pptx→svg import writes one `<text>`).
+- **Preview font**: `Slide.formula`'s preview carries no `font-family` unless the page sets
+  one, so DeckCraft uses its own default face (e.g. Segoe UI) instead of Cambria Math —
+  the face upstream writes into the OMML runs.
+- **Payload style fields**: `display`/`font_size`/`color`/`align` do not restyle the slide —
+  only the preview is drawn; they style the derived preview when the authored one is missing.
+- **Inline preview text is flattened** into its line's text box like any `<tspan>` (inline
+  style runs are a converter-wide gap): no per-run font/size around the formula.
+
 ## Gaps and how they are closed
 
 - **No SVG import in DeckCraft** → this converter is the import path.
-- **No equation/OMML commands** → formulas become pictures (upstream already has a
-  formula→SVG renderer) or plain text. Open question for upstream parity.
+- **No equation/OMML commands** (task:5937) → a formula keeps its authored SVG preview
+  (the same shapes upstream ships as its `mc:Fallback`), validated and warned with
+  `validate_formula_payload` / `inline_formula_marker_errors`, and a blank preview gets
+  the readable preview derived from its LaTeX; editable math stays a gap until DeckCraft
+  has an equation command. See the Formulas section.
 - **MP4 export is static slides** (task:5936) → `--deckcraft-video OUT.mp4`: PNG per
   slide (`render --all --scale 2`) + `ffmpeg` + mixed narration audio, done; slide
   transitions and object animations are not drawn frame by frame (see the Video export
