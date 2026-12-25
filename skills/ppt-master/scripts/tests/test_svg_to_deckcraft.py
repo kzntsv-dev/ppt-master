@@ -957,6 +957,23 @@ class FormulaFallbackTests(unittest.TestCase):
         self.assertEqual(len(plan.warnings), 1)
         self.assertIn('formula quadratic-formula', plan.warnings[0])
 
+    def test_formula_preview_text_inside_defs_is_not_reported_as_lost(self) -> None:
+        preview = '<defs><text>hidden template</text></defs><text>a = 1</text>'
+        plan = convert_svg(_page(_block_formula(preview)))
+        self.assertEqual(self._texts(plan), ['a = 1'])
+        self.assertEqual(len(plan.warnings), 1)
+        self.assertNotIn('was not converted', plan.warnings[0])
+
+    def test_formula_marker_without_bounds_says_it_cannot_draw_the_derived_preview(self) -> None:
+        svg = _block_formula('', {'latex': r'\frac{a}{b}', 'display': 'block'})
+        svg = svg.replace('data-pptx-x="190" ', '').replace('data-pptx-y="245" ', '')
+        svg = svg.replace('data-pptx-width="900" ', '').replace('data-pptx-height="180" ', '')
+        svg = svg.replace('data-pptx-bounds="190 245 900 180"', '')
+        plan = convert_svg(_page(svg))
+        self.assertEqual(self._texts(plan), [])
+        self.assertEqual(len(plan.warnings), 1)
+        self.assertIn('no bounds', plan.warnings[0])
+
     def test_formula_marker_without_preview_draws_the_readable_latex_preview(self) -> None:
         payload = {'latex': r'\frac{a}{b}', 'display': 'block', 'font_size': 36,
                    'color': '#173B57', 'align': 'center'}

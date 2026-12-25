@@ -95,6 +95,18 @@ _NON_RENDERED = {
     'defs', 'title', 'desc', 'style', 'metadata', 'linearGradient', 'radialGradient',
     'filter', 'symbol', 'marker', 'clipPath', 'mask',
 }
+def _rendered_text_nodes(root: ET.Element):
+    """<text> nodes a renderer would show: anything under defs/symbol/clipPath is not."""
+    def walk(elem: ET.Element):
+        for child in elem:
+            if _local(child.tag) in _NON_RENDERED:
+                continue
+            if _local(child.tag) == 'text':
+                yield child
+            yield from walk(child)
+    return walk(root)
+
+
 # DeckCraft `insert.chart` types verified on deckcraft-cli 0.20.0; an unknown name
 # silently becomes a clustered column, so every type outside this map stays fallback
 # shapes. Keys are the normalized (type, grouping) that upstream `_chart_kind` /
@@ -618,6 +630,8 @@ class _PageConverter:
             text = _readable_formula_preview(payload.get('latex'))
             if text and self._draw_formula_text(elem, payload, text):
                 notes.append('the preview is empty, drew the readable preview derived from the LaTeX')
+            elif text:
+                notes.append('the preview is empty and the marker has no bounds for a derived preview')
             else:
                 notes.append('the preview is empty and no readable preview could be derived')
         drawn = ''.join(
@@ -626,9 +640,7 @@ class _PageConverter:
         )
         # shortcut: only preview <text> is checked against the output; preview vector
         # geometry keeps the converter's general path/element gaps.
-        for node in elem.iter():
-            if _local(node.tag) != 'text':
-                continue
+        for node in _rendered_text_nodes(elem):
             content = ''.join(''.join(node.itertext()).split())
             if content and content not in drawn:
                 notes.append(f'preview text {content!r} was not converted')
