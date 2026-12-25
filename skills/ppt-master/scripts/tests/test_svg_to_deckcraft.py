@@ -45,6 +45,7 @@ from svg_to_deckcraft.video import (  # noqa: E402
     concat_list_text,
     export_video,
     ffmpeg_command,
+    filter_graph_text,
     slide_specs,
     sort_frames,
 )
@@ -1894,22 +1895,24 @@ class VideoCommandTests(unittest.TestCase):
             VideoSlide(Path('b.png'), 2500, None),
             VideoSlide(Path('c.png'), 1000, Path('c.wav')),
         ]
-        cmd = ffmpeg_command('ffmpeg', slides, Path('out.mp4'), Path('list.txt'))
+        cmd = ffmpeg_command('ffmpeg', slides, Path('out.mp4'), Path('list.txt'), Path('filter.txt'))
         self.assertEqual(cmd[0], 'ffmpeg')
         self.assertEqual(cmd[cmd.index('-f') + 1], 'concat')
         self.assertEqual(cmd[cmd.index('-safe') + 1], '0')
-        self.assertEqual(cmd[cmd.index('-filter_complex') + 1], (
-            '[0:v]fps=30,format=yuv420p[v];'
-            '[1:a]atrim=duration=1.900,aresample=48000,aformat=channel_layouts=stereo,'
-            'adelay=0:all=1[a0];'
-            '[2:a]atrim=duration=1.000,aresample=48000,aformat=channel_layouts=stereo,'
-            'adelay=4400:all=1[a1];'
-            '[a0][a1]amix=inputs=2:normalize=0,apad[a]'
-        ))
+        # The graph goes into a file: argv must stay short on narrated decks.
+        self.assertEqual(cmd[cmd.index('-/filter_complex') + 1], 'filter.txt')
         self.assertEqual(
             [cmd[i + 1] for i, arg in enumerate(cmd) if arg == '-i'],
             ['list.txt', 'a.wav', 'c.wav'],
         )
+        self.assertEqual(filter_graph_text(slides), (
+            '[0:v]fps=30,format=yuv420p[v];'
+            '[1:a]atrim=duration=1.900,aresample=48000,aformat=channel_layouts=stereo,'
+            'adelay=0:all=1[a0];'
+            '[3:a]atrim=duration=1.000,aresample=48000,aformat=channel_layouts=stereo,'
+            'adelay=4400:all=1[a2];'
+            '[a0][a2]amix=inputs=2:normalize=0,apad[a]'
+        ))
         pairs = list(zip(cmd, cmd[1:]))
         for pair in (('-map', '[v]'), ('-map', '[a]'), ('-c:v', 'libx264'),
                      ('-pix_fmt', 'yuv420p'), ('-movflags', '+faststart'), ('-t', '5.400')):
@@ -1917,15 +1920,22 @@ class VideoCommandTests(unittest.TestCase):
 
     def test_command_without_audio_maps_only_the_video(self) -> None:
         slides = [VideoSlide(Path('a.png'), 2000), VideoSlide(Path('b.png'), 2000)]
-        cmd = ffmpeg_command('ffmpeg', slides, Path('out.mp4'), Path('list.txt'))
-        self.assertEqual(
-            cmd[cmd.index('-filter_complex') + 1],
-            '[0:v]fps=30,format=yuv420p[v]',
-        )
+        cmd = ffmpeg_command('ffmpeg', slides, Path('out.mp4'), Path('list.txt'), Path('filter.txt'))
+        self.assertEqual(filter_graph_text(slides), '[0:v]fps=30,format=yuv420p[v]')
         self.assertEqual([cmd[i + 1] for i, arg in enumerate(cmd) if arg == '-i'], ['list.txt'])
         self.assertNotIn('[a]', cmd)
         self.assertNotIn('-c:a', cmd)
         self.assertIn(('-t', '4.000'), list(zip(cmd, cmd[1:])))
+
+    def test_narrated_command_stays_short_at_300_slides(self) -> None:
+        slides = [
+            VideoSlide(Path(f'slide-{index}.png'), 1000, Path(f'audio/{index:03d}.mp3'))
+            for index in range(1, 301)
+        ]
+        cmd = ffmpeg_command('ffmpeg', slides, Path('out.mp4'), Path('l.txt'), Path('f.txt'))
+        # Only the per-slide audio inputs grow with N; the graph is a fixed-length path.
+        self.assertLess(len(' '.join(cmd)), 31000)
+        self.assertGreater(len(filter_graph_text(slides)), 31000)
 
     def test_concat_list_holds_each_slide_and_repeats_the_last_file(self) -> None:
         slides = [

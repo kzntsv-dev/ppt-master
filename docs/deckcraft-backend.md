@@ -173,8 +173,11 @@ Pipeline, after the `.pptx` is written:
    `duration <hold>` per slide, last file repeated), `fps=30`, `libx264`, `yuv420p`,
    `-movflags +faststart`, output capped at the total hold by `-t`. A concat list keeps
    the command line at one `-i` instead of one input per slide (argv overflowed the
-   Windows 32k limit at ~200 slides); frames are sorted by their numeric index so
-   `slide-100.png` does not sort before `slide-11.png`.
+   Windows 32k limit at ~200 slides). The filter graph is written to a file
+   (`-/filter_complex FILE`), so only the per-slide narration `-i` inputs still grow
+   with N (~60 chars each; ~400 narrated slides hit the limit, where the export fails
+   with a clear message instead of a Windows error). Frames are sorted by their numeric
+   index so `slide-100.png` does not sort before `slide-11.png`.
 5. A deck without narration audio gives a video with **no audio stream** (not a silent
    track).
 6. Output is written as `<stem>.part.mp4` and renamed on success, so a render or ffmpeg

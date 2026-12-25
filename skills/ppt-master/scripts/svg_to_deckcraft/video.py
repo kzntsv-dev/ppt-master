@@ -101,33 +101,45 @@ def concat_list_text(slides: list[VideoSlide]) -> str:
     return '\n'.join(lines) + '\n'
 
 
-def ffmpeg_command(ffmpeg: str, slides: list[VideoSlide], out_path: Path, list_path: Path, fps: int = FPS) -> list[str]:
-    """ffmpeg argv: the concat list drives the video, narration is delayed per slide."""
-    args = [ffmpeg, '-y', '-loglevel', 'error', '-f', 'concat', '-safe', '0', '-i', str(list_path)]
-    audio_count = 0
+def filter_graph_text(slides: list[VideoSlide], fps: int = FPS) -> str:
+    """Filter graph: video from the concat list, narration delayed to its slide start.
+
+    Written to a file (`-/filter_complex FILE`): the graph is ~105 characters per
+    narrated slide, which overflowed the Windows 32k command line at ~195 slides.
+    """
     chains = [f'[0:v]fps={fps},format=yuv420p[v]']
     labels: list[str] = []
     start_ms = 0
-    for slide in slides:
+    for index, slide in enumerate(slides):
         if slide.audio is not None:
-            args.extend(['-i', str(slide.audio)])
-            labels.append(f'[a{audio_count}]')
+            labels.append(f'[a{index}]')
             chains.append(
-                f'[{1 + audio_count}:a]atrim=duration={slide.milliseconds / 1000:.3f},'
+                f'[{1 + index}:a]atrim=duration={slide.milliseconds / 1000:.3f},'
                 f'aresample=48000,aformat=channel_layouts=stereo,'
-                f'adelay={start_ms}:all=1[a{audio_count}]',
+                f'adelay={start_ms}:all=1[a{index}]',
             )
-            audio_count += 1
         start_ms += slide.milliseconds
     if labels:
         # apad + `-t` keep the audio stream as long as the video on a quiet tail.
         chains.append(''.join(labels) + f'amix=inputs={len(labels)}:normalize=0,apad[a]')
-    args.extend(['-filter_complex', ';'.join(chains), '-map', '[v]'])
-    if labels:
+    return ';'.join(chains)
+
+
+def ffmpeg_command(ffmpeg: str, slides: list[VideoSlide], out_path: Path, list_path: Path, filter_path: Path, fps: int = FPS) -> list[str]:
+    """ffmpeg argv: the concat list drives the video, narration is delayed per slide."""
+    args = [ffmpeg, '-y', '-loglevel', 'error', '-f', 'concat', '-safe', '0', '-i', str(list_path)]
+    has_audio = False
+    for slide in slides:
+        if slide.audio is not None:
+            args.extend(['-i', str(slide.audio)])
+            has_audio = True
+    args.extend(['-/filter_complex', str(filter_path), '-map', '[v]'])
+    if has_audio:
         args.extend(['-map', '[a]', '-c:a', 'aac'])
+    total_ms = sum(slide.milliseconds for slide in slides)
     args.extend([
         '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-movflags', '+faststart',
-        '-t', f'{start_ms / 1000:.3f}', str(out_path),
+        '-t', f'{total_ms / 1000:.3f}', str(out_path),
     ])
     return args
 
@@ -174,14 +186,28 @@ def export_video(deck_path: Path, lines: list[str], out_path: Path, cli: str) ->
             ]
             list_path = Path(tmp) / 'slides.concat.txt'
             list_path.write_text(concat_list_text(slides), encoding='utf-8')
+            filter_path = Path(tmp) / 'filter.txt'
+            filter_path.write_text(filter_graph_text(slides), encoding='utf-8')
+            command = ffmpeg_command(ffmpeg, slides, partial, list_path, filter_path)
+            # shortcut: only the per-slide audio inputs still grow with N (~60 chars each);
+            # switch them to a concat-style input if narrated decks pass ~400 slides.
+            command_length = len(' '.join(command))
+            if command_length > 31000:
+                print(
+                    'Error: DeckCraft video: ffmpeg command line too long for Windows '
+                    f'({command_length} chars, limit 32767); split the deck.',
+                    file=sys.stderr,
+                )
+                return 1
             result = subprocess.run(
-                ffmpeg_command(ffmpeg, slides, partial, list_path),
+                command,
                 capture_output=True, text=True, encoding='utf-8', errors='replace',
             )
             if result.returncode != 0 or not partial.is_file():
                 detail = (result.stderr or result.stdout).strip()
+                suffix = f': {detail}' if detail else ''
                 print(
-                    f'Error: DeckCraft video: ffmpeg failed (exit {result.returncode}): {detail}',
+                    f'Error: DeckCraft video: ffmpeg failed (exit {result.returncode}){suffix}',
                     file=sys.stderr,
                 )
                 return 1
