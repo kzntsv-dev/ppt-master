@@ -7,6 +7,8 @@ Converts one authored SVG page (subset of SVG) into DeckCraft `run` commands
 in docs/deckcraft-backend.md. Primitives (shapes, text, images, fills, strokes,
 effects, rotation) plus the `data-pptx-replace-with` chart/table groups, which
 become native DeckCraft charts and tables instead of their fallback shapes.
+Formula markers (`data-pptx-replace-with="formula"`, `data-pptx-inline-formula`)
+stay their authored SVG preview: DeckCraft 0.20.0 has no equation/OMML command.
 Slide transitions and object animations are resolved by `svg_to_deckcraft.motion`
 from the CLI flags and the project's `animations.json`; page narration audio is
 resolved by `svg_to_deckcraft.narration` from the `--recorded-narration` /
@@ -53,6 +55,11 @@ from svg_to_pptx.native_objects.chart_data import (  # noqa: E402
 from svg_to_pptx.native_objects.chart_style import (  # noqa: E402
     _chart_companion_entries,
     _chart_title_is_bounded,
+)
+from svg_to_pptx.native_objects.formula import validate_formula_payload  # noqa: E402
+from svg_to_pptx.native_objects.inline_formula import (  # noqa: E402
+    INLINE_FORMULA_ATTR,
+    inline_formula_marker_errors,
 )
 from svg_to_pptx.native_objects.marker_attributes import (  # noqa: E402
     NativeMarkerAttributeError,
@@ -181,6 +188,23 @@ def _attrs(elem: ET.Element) -> dict[str, str]:
             key, value = decl.split(':', 1)
             out[key.strip()] = value.strip()
     return out
+
+
+def _readable_formula_preview(latex: Any, inline: bool = False) -> str:
+    """Readable one-line preview derived from LaTeX, the way upstream `Slide.formula` derives one."""
+    if not isinstance(latex, str) or not latex.strip():
+        return ''
+    # Local import: the pptx_to_svg importer is only needed when a preview is missing.
+    from pptx_to_svg.formula_import import _preview_root
+    from svg_to_pptx.native_objects.formula_compiler import (
+        compile_latex_to_inline_omml,
+        compile_latex_to_omml,
+    )
+    try:
+        omml = (compile_latex_to_inline_omml if inline else compile_latex_to_omml)(latex)
+        return ' '.join(_preview_root(ET.fromstring(omml)).split())
+    except (ValueError, SyntaxError):
+        return ''
 
 
 def _cell_text(cell: Any) -> str:
@@ -359,6 +383,7 @@ class _PageConverter:
         root = _attrs(self.root)
         root_props = {key: value for key, value in root.items() if key in _INHERITED}
         alpha = _num(root.get('opacity'), 1.0)
+        self._inline_formulas()
         for child in self.root:
             before = len(self.plan.shape_commands)
             self._walk_one(child, root_props, alpha)
@@ -399,7 +424,7 @@ class _PageConverter:
         props = {**inherited, **{key: value for key, value in own.items() if key in _INHERITED}}
         child_alpha = alpha * _num(own.get('opacity'), 1.0) if 'opacity' in own else alpha
         if tag in ('g', 'a', 'svg'):
-            if tag == 'g' and self._native_object(child):
+            if tag == 'g' and self._native_object(child, props, child_alpha):
                 return
             self._walk(child, props, child_alpha)
             return
@@ -510,13 +535,16 @@ class _PageConverter:
             }}
         return None  # shortcut: only feDropShadow maps to shape.effects
 
-    def _native_object(self, elem: ET.Element) -> bool:
-        """Emit the native chart/table of a replacement marker group; False keeps the fallback."""
+    def _native_object(self, elem: ET.Element, inherited: dict[str, str], alpha: float) -> bool:
+        """Convert a marker group natively (chart, table) or as its formula preview; False keeps the fallback."""
         try:
             kind = native_replacement_kind(elem)
         except NativeMarkerAttributeError as exc:
             self.plan.warnings.append(f'{exc}; kept the fallback shapes')
             return False
+        if kind == 'formula':
+            self._formula(elem, inherited, alpha)
+            return True
         if kind not in ('chart', 'table'):
             return False
         try:
@@ -555,6 +583,78 @@ class _PageConverter:
                 x, y = inferred[0], inferred[1]
                 width, height = inferred[2] - x, inferred[3] - y
         return (x, y, width, height) if width > 0 and height > 0 else None
+
+    def _inline_formulas(self) -> None:
+        """Report inline formula runs: DeckCraft has no OMML, the preview text is kept."""
+        markers = [node for node in self.root.iter() if node.get(INLINE_FORMULA_ATTR) is not None]
+        if not markers:
+            return
+        for error in inline_formula_marker_errors(self.root):
+            self.plan.warnings.append(f'inline formula: {error}')
+        self.plan.warnings.append(
+            f'inline formula: DeckCraft has no OMML/equation command, '
+            f'kept the preview text of {len(markers)} marker(s)'
+        )
+
+    def _formula(self, elem: ET.Element, inherited: dict[str, str], alpha: float) -> None:
+        """Keep a block formula as its authored SVG preview: DeckCraft 0.20.0 has no OMML.
+
+        Upstream ships the same preview as the fallback for non-PowerPoint clients, so
+        the walk itself is unchanged; the marker is validated with upstream's contract,
+        the preview text is checked against what was drawn, and a blank preview gets a
+        readable one derived from the LaTeX instead of a silent hole on the slide.
+        """
+        label = elem.get('id') or '<unnamed>'
+        start = len(self.plan.commands)
+        self._walk(elem, inherited, alpha)
+        payload: dict[str, Any] = {}
+        notes: list[str] = []
+        try:
+            payload = _load_payload(elem, 'formula')
+            validate_formula_payload(payload, preview=elem)
+        except (RuntimeError, NativeMarkerAttributeError) as exc:
+            notes.append(str(exc))
+        if len(self.plan.commands) == start:
+            text = _readable_formula_preview(payload.get('latex'))
+            if text and self._draw_formula_text(elem, payload, text):
+                notes.append('the preview is empty, drew the readable preview derived from the LaTeX')
+            else:
+                notes.append('the preview is empty and no readable preview could be derived')
+        drawn = ''.join(
+            ''.join(str(body.get('text', '')).split())
+            for command, body in self.plan.commands[start:] if command == 'insert.textBox'
+        )
+        # shortcut: only preview <text> is checked against the output; preview vector
+        # geometry keeps the converter's general path/element gaps.
+        for node in elem.iter():
+            if _local(node.tag) != 'text':
+                continue
+            content = ''.join(''.join(node.itertext()).split())
+            if content and content not in drawn:
+                notes.append(f'preview text {content!r} was not converted')
+        notes.append('DeckCraft has no OMML/equation command, kept the SVG preview shapes')
+        self.plan.warnings.append(f'formula {label}: ' + '; '.join(notes))
+
+    def _draw_formula_text(self, elem: ET.Element, payload: dict[str, Any], text: str) -> bool:
+        """Draw a readable formula preview inside the marker bounds; False without a box."""
+        bounds = self._native_bounds(elem, payload)
+        if bounds is None:
+            return False
+        x, y, width, height = bounds
+        size = _num(payload.get('font_size'), 28)
+        measured = measure_text(text, size=size, family='Cambria Math', include_headroom=False)
+        if measured > 0:
+            # Same fit as upstream `Slide.formula`: keep the line inside the marker box.
+            size = min(size, size * width / measured, height / _TEXT_LINE_EM)
+        align = str(payload.get('align') or 'center').strip().lower()
+        self._emit_text_line(text, {'left': x, 'right': x + width}.get(align, x + width / 2),
+                             y + height / 2 + 0.25 * size, {
+                                 'font-size': str(size),
+                                 'text-anchor': {'left': 'start', 'right': 'end'}.get(align, 'middle'),
+                                 'fill': str(payload.get('color') or '#000000'),
+                                 'font-family': 'Cambria Math',
+                             }, 1.0)
+        return True
 
     def _native_chart(self, elem, payload, bounds) -> bool:
         label = payload.get('name') or elem.get('id') or '<unnamed>'
@@ -985,7 +1085,17 @@ class _PageConverter:
                 line_props = child_props
             line_y = next_y
             cursor_y = next_y
-            parts.append(''.join(child.itertext()))
+            content = ''.join(child.itertext())
+            if not content.strip() and child.get(INLINE_FORMULA_ATTR) is not None:
+                # An inline marker without preview text would leave a hole where the math was:
+                # draw the readable preview derived from its LaTeX instead.
+                content = _readable_formula_preview(child.get(INLINE_FORMULA_ATTR), inline=True)
+                if content:
+                    self.plan.warnings.append(
+                        f'inline formula: <tspan> preview text is empty, drew the readable '
+                        f'preview derived from the LaTeX {content!r}'
+                    )
+            parts.append(content)
             if child.tail:
                 parts.append(child.tail)
         lines.append((parts, line_x, line_y, line_props))

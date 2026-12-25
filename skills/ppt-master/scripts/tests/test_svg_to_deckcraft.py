@@ -901,6 +901,126 @@ class NativeObjectTests(unittest.TestCase):
         self.assertAlmostEqual(int(off.group(1)) / 12700, 162 * 0.75 + (90 * 0.75 - width) / 2, delta=1.0)
 
 
+FORMULA_LATEX = r'\frac{-b \pm \sqrt{b^2-4ac}}{2a}'
+FORMULA_PREVIEW = '(-b ± √(b²−4ac)) / 2a'
+FORMULA_TEXT = (
+    f'<text x="640" y="345" text-anchor="middle" font-size="42" fill="#173B57">{FORMULA_PREVIEW}</text>'
+)
+INLINE_FORMULA_TEXT = (
+    '<text x="100" y="600" font-size="28" fill="#173B57">The ratio '
+    '<tspan data-pptx-inline-formula="\\frac{a_i}{b_i}">aᵢ/bᵢ</tspan> remains stable.</text>'
+)
+
+
+def _block_formula(preview: str = FORMULA_TEXT, payload: dict | str | None = None) -> str:
+    """Authoring block-formula marker from native-formula.md §2.2 with the given preview body."""
+    if payload is None:
+        payload = {
+            'latex': FORMULA_LATEX, 'display': 'block', 'font_size': 42,
+            'color': '#173B57', 'align': 'center',
+        }
+    raw = payload if isinstance(payload, str) else json.dumps(payload)
+    return (
+        '<g id="quadratic-formula" data-pptx-replace-with="formula" '
+        'data-pptx-x="190" data-pptx-y="245" data-pptx-width="900" data-pptx-height="180" '
+        'data-pptx-bounds="190 245 900 180">'
+        '<metadata type="application/json"><![CDATA[' + raw + ']]></metadata>'
+        + preview + '</g>'
+    )
+
+
+class FormulaFallbackTests(unittest.TestCase):
+    """DeckCraft 0.20.0 has no equation/OMML command, so the authored SVG preview ships."""
+
+    def _texts(self, plan) -> list[str]:
+        return [payload['text'] for command, payload in plan.commands if command == 'insert.textBox']
+
+    def test_block_formula_preview_text_is_kept_and_the_gap_is_warned(self) -> None:
+        plan = convert_svg(_page(_block_formula()))
+        self.assertEqual(self._texts(plan), [FORMULA_PREVIEW])
+        self.assertIn(('format.align', {'align': 'center'}), plan.commands)
+        self.assertIn(('format.color', {'color': '#173B57'}), plan.commands)
+        self.assertEqual(len(plan.warnings), 1)
+        self.assertIn('formula quadratic-formula', plan.warnings[0])
+        self.assertIn('OMML', plan.warnings[0])
+
+    def test_vector_preview_shapes_are_drawn_unchanged(self) -> None:
+        preview = (
+            '<text x="520" y="300" text-anchor="middle" font-size="36" fill="#173B57">'
+            '−b ± √(b²−4ac)</text>'
+            '<line x1="420" y1="318" x2="820" y2="318" stroke="#173B57" stroke-width="3"/>'
+            '<text x="620" y="360" text-anchor="middle" font-size="36" fill="#173B57">2a</text>'
+        )
+        plan = convert_svg(_page(_block_formula(preview)))
+        self.assertEqual(self._texts(plan), ['−b ± √(b²−4ac)', '2a'])
+        self.assertTrue(any(command == 'shape.freeform' for command, _ in plan.commands))
+        self.assertEqual(len(plan.warnings), 1)
+        self.assertIn('formula quadratic-formula', plan.warnings[0])
+
+    def test_formula_marker_without_preview_draws_the_readable_latex_preview(self) -> None:
+        payload = {'latex': r'\frac{a}{b}', 'display': 'block', 'font_size': 36,
+                   'color': '#173B57', 'align': 'center'}
+        plan = convert_svg(_page(_block_formula('', payload)))
+        self.assertEqual(self._texts(plan), ['(a)/(b)'])
+        self.assertEqual(len(plan.warnings), 1)
+        self.assertIn('derived', plan.warnings[0])
+
+    def test_formula_with_missing_latex_warns_and_keeps_the_preview(self) -> None:
+        plan = convert_svg(_page(_block_formula(payload={'display': 'block'})))
+        self.assertEqual(self._texts(plan), [FORMULA_PREVIEW])
+        self.assertEqual(len(plan.warnings), 1)
+        self.assertIn('formula quadratic-formula', plan.warnings[0])
+        self.assertIn('latex', plan.warnings[0])
+
+    def test_formula_with_invalid_metadata_json_warns_and_keeps_the_preview(self) -> None:
+        plan = convert_svg(_page(_block_formula(payload='{not json')))
+        self.assertEqual(self._texts(plan), [FORMULA_PREVIEW])
+        self.assertEqual(len(plan.warnings), 1)
+        self.assertIn('not valid JSON', plan.warnings[0])
+
+    def test_inline_formula_preview_text_is_kept_and_warned(self) -> None:
+        plan = convert_svg(_page(INLINE_FORMULA_TEXT))
+        self.assertEqual(self._texts(plan), ['The ratio aᵢ/bᵢ remains stable.'])
+        self.assertEqual(len(plan.warnings), 1)
+        self.assertIn('inline formula', plan.warnings[0])
+        self.assertIn('OMML', plan.warnings[0])
+
+    def test_inline_formula_with_empty_preview_draws_the_readable_latex_preview(self) -> None:
+        svg = _page(
+            '<text x="100" y="600" font-size="28" fill="#173B57">a '
+            '<tspan data-pptx-inline-formula="x_i^2"></tspan> b</text>'
+        )
+        plan = convert_svg(svg)
+        self.assertEqual(self._texts(plan), ['a x_(i)^(2) b'])
+        self.assertTrue(any('requires non-empty visible SVG preview text' in w for w in plan.warnings))
+        self.assertTrue(any('derived' in w for w in plan.warnings))
+
+    @unittest.skipUnless(find_deckcraft_cli(), 'deckcraft-cli not found in PATH')
+    def test_exported_pptx_keeps_the_formulas_as_preview_shapes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            project = Path(tmp) / 'formula'
+            svg_dir = project / 'svg_output'
+            svg_dir.mkdir(parents=True)
+            (svg_dir / 'p01.svg').write_text(_page(
+                '<rect x="0" y="0" width="1280" height="720" fill="#FFFFFF"/>'
+                + _block_formula() + INLINE_FORMULA_TEXT
+            ), encoding='utf-8')
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rc = export_deckcraft(project, SimpleNamespace(output=None, source=None))
+            self.assertEqual(rc, 0, err.getvalue())
+            pptx = project / 'exports' / 'formula_DECKCRAFT.pptx'
+            with zipfile.ZipFile(pptx) as archive:
+                slide = archive.read('ppt/slides/slide1.xml').decode('utf-8')
+            warnings = (project / 'validation' / 'formula_DECKCRAFT.warnings.txt').read_text(
+                encoding='utf-8')
+        self.assertIn(FORMULA_PREVIEW, slide)
+        self.assertIn('The ratio aᵢ/bᵢ remains stable.', slide)
+        self.assertNotIn('oMath', slide)
+        self.assertIn('formula quadratic-formula', warnings)
+        self.assertIn('inline formula', warnings)
+
+
 MOTION_SVG = _page(
     '<g id="title"><text x="60" y="90" font-size="44" fill="#111111">Title</text></g>'
     '<g id="chart"><rect x="100" y="200" width="400" height="200" fill="#336699"/></g>'
