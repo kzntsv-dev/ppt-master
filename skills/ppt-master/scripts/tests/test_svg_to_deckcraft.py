@@ -42,9 +42,11 @@ from svg_to_deckcraft.narration import (  # noqa: E402
 from svg_to_deckcraft.video import (  # noqa: E402
     DEFAULT_SLIDE_MS,
     VideoSlide,
+    concat_list_text,
     export_video,
     ffmpeg_command,
     slide_specs,
+    sort_frames,
 )
 from text_measure import measure_text  # noqa: E402
 
@@ -1892,41 +1894,56 @@ class VideoCommandTests(unittest.TestCase):
             VideoSlide(Path('b.png'), 2500, None),
             VideoSlide(Path('c.png'), 1000, Path('c.wav')),
         ]
-        cmd = ffmpeg_command('ffmpeg', slides, Path('out.mp4'))
+        cmd = ffmpeg_command('ffmpeg', slides, Path('out.mp4'), Path('list.txt'))
         self.assertEqual(cmd[0], 'ffmpeg')
+        self.assertEqual(cmd[cmd.index('-f') + 1], 'concat')
+        self.assertEqual(cmd[cmd.index('-safe') + 1], '0')
         self.assertEqual(cmd[cmd.index('-filter_complex') + 1], (
-            '[0:v][1:v][2:v]concat=n=3:v=1:a=0,fps=30,format=yuv420p[v];'
-            '[3:a]atrim=duration=1.900,aresample=48000,aformat=channel_layouts=stereo,'
+            '[0:v]fps=30,format=yuv420p[v];'
+            '[1:a]atrim=duration=1.900,aresample=48000,aformat=channel_layouts=stereo,'
             'adelay=0:all=1[a0];'
-            '[4:a]atrim=duration=1.000,aresample=48000,aformat=channel_layouts=stereo,'
+            '[2:a]atrim=duration=1.000,aresample=48000,aformat=channel_layouts=stereo,'
             'adelay=4400:all=1[a1];'
             '[a0][a1]amix=inputs=2:normalize=0,apad[a]'
         ))
         self.assertEqual(
             [cmd[i + 1] for i, arg in enumerate(cmd) if arg == '-i'],
-            ['a.png', 'b.png', 'c.png', 'a.wav', 'c.wav'],
+            ['list.txt', 'a.wav', 'c.wav'],
         )
-        loops = [tuple(cmd[i:i + 6]) for i in range(len(cmd))]
-        self.assertIn(('-loop', '1', '-t', '1.900', '-i', 'a.png'), loops)
-        self.assertIn(('-loop', '1', '-t', '2.500', '-i', 'b.png'), loops)
         pairs = list(zip(cmd, cmd[1:]))
         for pair in (('-map', '[v]'), ('-map', '[a]'), ('-c:v', 'libx264'),
                      ('-pix_fmt', 'yuv420p'), ('-movflags', '+faststart'), ('-t', '5.400')):
             self.assertIn(pair, pairs)
-        self.assertEqual(cmd[-1], 'out.mp4')
 
     def test_command_without_audio_maps_only_the_video(self) -> None:
         slides = [VideoSlide(Path('a.png'), 2000), VideoSlide(Path('b.png'), 2000)]
-        cmd = ffmpeg_command('ffmpeg', slides, Path('out.mp4'))
+        cmd = ffmpeg_command('ffmpeg', slides, Path('out.mp4'), Path('list.txt'))
         self.assertEqual(
             cmd[cmd.index('-filter_complex') + 1],
-            '[0:v][1:v]concat=n=2:v=1:a=0,fps=30,format=yuv420p[v]',
+            '[0:v]fps=30,format=yuv420p[v]',
         )
-        self.assertEqual([cmd[i + 1] for i, arg in enumerate(cmd) if arg == '-i'], ['a.png', 'b.png'])
+        self.assertEqual([cmd[i + 1] for i, arg in enumerate(cmd) if arg == '-i'], ['list.txt'])
         self.assertNotIn('[a]', cmd)
         self.assertNotIn('-c:a', cmd)
         self.assertIn(('-t', '4.000'), list(zip(cmd, cmd[1:])))
 
+    def test_concat_list_holds_each_slide_and_repeats_the_last_file(self) -> None:
+        slides = [
+            VideoSlide(Path("it's.png"), 1900),
+            VideoSlide(Path('b.png'), 2500, Path('b.wav')),
+        ]
+        self.assertEqual(concat_list_text(slides), (
+            "file 'it'\\''s.png'\n"
+            'duration 1.900\n'
+            "file 'b.png'\n"
+            'duration 2.500\n'
+            "file 'b.png'\n"
+        ))
+
+    def test_frames_sort_numerically_past_slide_99(self) -> None:
+        names = [f'slide-{index}.png' for index in (1, 2, 10, 11, 98, 99, 100, 101)]
+        shuffled = [Path(name) for name in reversed(names)]
+        self.assertEqual([path.name for path in sort_frames(shuffled)], names)
 
 HAS_VIDEO_TOOLS = bool(find_deckcraft_cli() and shutil.which('ffmpeg') and shutil.which('ffprobe'))
 

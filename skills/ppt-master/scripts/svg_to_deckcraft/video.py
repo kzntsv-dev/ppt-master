@@ -24,6 +24,7 @@ Dependencies:
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -70,16 +71,41 @@ def slide_specs(lines: list[str], default_ms: int = DEFAULT_SLIDE_MS) -> list[tu
     return specs
 
 
-def ffmpeg_command(ffmpeg: str, slides: list[VideoSlide], out_path: Path, fps: int = FPS) -> list[str]:
-    """ffmpeg argv: one looped PNG per slide joined by `concat`, narration delayed per slide."""
-    args = [ffmpeg, '-y', '-loglevel', 'error']
+def _frame_sort_key(path: Path) -> int:
+    """Numeric slide index of `slide-NN.png` (`render --all` does not zero-pad past 99)."""
+    match = re.search(r'(\d+)$', path.stem)
+    return int(match.group(1)) if match else 0
+
+
+def sort_frames(paths: list[Path]) -> list[Path]:
+    """Frames in slide order; lexical sort would put slide-100 before slide-11."""
+    return sorted(paths, key=_frame_sort_key)
+
+
+def concat_list_text(slides: list[VideoSlide]) -> str:
+    """ffmpeg concat-demuxer list: one image per slide with its hold time.
+
+    The last file is repeated without a duration: the demuxer ignores a trailing
+    `duration` entry, so the repeat gives the final slide its full hold time. A concat
+    list keeps the command line short (one `-i` instead of one input per slide, which
+    overflows the Windows 32k command line at ~200 slides).
+    """
+    lines: list[str] = []
     for slide in slides:
-        args.extend(['-loop', '1', '-t', f'{slide.milliseconds / 1000:.3f}', '-i', str(slide.image)])
+        quoted = str(slide.image).replace("'", "'\\''")
+        lines.append(f"file '{quoted}'")
+        lines.append(f'duration {slide.milliseconds / 1000:.3f}')
+    if slides:
+        quoted = str(slides[-1].image).replace("'", "'\\''")
+        lines.append(f"file '{quoted}'")
+    return '\n'.join(lines) + '\n'
+
+
+def ffmpeg_command(ffmpeg: str, slides: list[VideoSlide], out_path: Path, list_path: Path, fps: int = FPS) -> list[str]:
+    """ffmpeg argv: the concat list drives the video, narration is delayed per slide."""
+    args = [ffmpeg, '-y', '-loglevel', 'error', '-f', 'concat', '-safe', '0', '-i', str(list_path)]
     audio_count = 0
-    chains = [
-        ''.join(f'[{index}:v]' for index in range(len(slides)))
-        + f'concat=n={len(slides)}:v=1:a=0,fps={fps},format=yuv420p[v]',
-    ]
+    chains = [f'[0:v]fps={fps},format=yuv420p[v]']
     labels: list[str] = []
     start_ms = 0
     for slide in slides:
@@ -87,7 +113,7 @@ def ffmpeg_command(ffmpeg: str, slides: list[VideoSlide], out_path: Path, fps: i
             args.extend(['-i', str(slide.audio)])
             labels.append(f'[a{audio_count}]')
             chains.append(
-                f'[{len(slides) + audio_count}:a]atrim=duration={slide.milliseconds / 1000:.3f},'
+                f'[{1 + audio_count}:a]atrim=duration={slide.milliseconds / 1000:.3f},'
                 f'aresample=48000,aformat=channel_layouts=stereo,'
                 f'adelay={start_ms}:all=1[a{audio_count}]',
             )
@@ -132,12 +158,13 @@ def export_video(deck_path: Path, lines: list[str], out_path: Path, cli: str) ->
                 [cli, 'render', str(deck_path), '--all', '--scale', str(SCALE), tmp],
                 capture_output=True, text=True, encoding='utf-8', errors='replace',
             )
-            frames = sorted(Path(tmp).glob('slide-*.png'))
+            frames = sort_frames(list(Path(tmp).glob('slide-*.png')))
             if result.returncode != 0 or len(frames) != len(specs):
                 detail = (result.stderr or result.stdout).strip()
+                suffix = f': {detail}' if detail else ''
                 print(
                     f'Error: DeckCraft video: deckcraft-cli render failed (exit {result.returncode}, '
-                    f'{len(frames)} of {len(specs)} slides drawn): {detail}',
+                    f'{len(frames)} of {len(specs)} slides drawn){suffix}',
                     file=sys.stderr,
                 )
                 return 1
@@ -145,8 +172,10 @@ def export_video(deck_path: Path, lines: list[str], out_path: Path, cli: str) ->
                 VideoSlide(image, milliseconds, audio)
                 for image, (milliseconds, audio) in zip(frames, specs)
             ]
+            list_path = Path(tmp) / 'slides.concat.txt'
+            list_path.write_text(concat_list_text(slides), encoding='utf-8')
             result = subprocess.run(
-                ffmpeg_command(ffmpeg, slides, partial),
+                ffmpeg_command(ffmpeg, slides, partial, list_path),
                 capture_output=True, text=True, encoding='utf-8', errors='replace',
             )
             if result.returncode != 0 or not partial.is_file():

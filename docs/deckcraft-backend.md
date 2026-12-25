@@ -169,9 +169,12 @@ Pipeline, after the `.pptx` is written:
    to 48 kHz stereo and mixed (`amix normalize=0`, `apad` to the video length). This is
    the model DeckCraft plays: audio begins at the slide transition, no start delay (see
    the narration start-floor gap above).
-4. ffmpeg: one `-loop 1 -t <hold>` PNG input per slide, `concat=n=N:v=1:a=0` filter,
-   `fps=30`, `libx264`, `yuv420p`, `-movflags +faststart`, output capped at the total
-   hold by `-t`.
+4. ffmpeg: the PNGs are joined through a concat-demuxer list (`file '<png>'` +
+   `duration <hold>` per slide, last file repeated), `fps=30`, `libx264`, `yuv420p`,
+   `-movflags +faststart`, output capped at the total hold by `-t`. A concat list keeps
+   the command line at one `-i` instead of one input per slide (argv overflowed the
+   Windows 32k limit at ~200 slides); frames are sorted by their numeric index so
+   `slide-100.png` does not sort before `slide-11.png`.
 5. A deck without narration audio gives a video with **no audio stream** (not a silent
    track).
 6. Output is written as `<stem>.part.mp4` and renamed on success, so a render or ffmpeg
@@ -187,6 +190,8 @@ Limits (gaps):
   but the video does not call it and adds no ffmpeg fade. A transition costs nothing in
   the timeline.
 - **No `--scale` / fps options**: 1920x1080 at 30 fps are fixed.
+- **Mono narration is ~3 dB quieter**: `aformat=channel_layouts=stereo` upmixes mono
+  with 0.707 per channel (a common swresample rule); stereo sources are unchanged.
 - **Only in the exporting run**: the video is built from the command lines of the export
   that just ran (`--deckcraft-video` needs `--backend deckcraft`); there is no mode that
   encodes an existing `.pptx`/`.deckcraft` without exporting it again.
